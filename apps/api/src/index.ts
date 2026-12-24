@@ -8,6 +8,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "zod";
+import {createDatabasePool} from "./db.js";
 import {
   restaurants, dishes, users, orders, confirmations, createUser, findUserByToken, getCart,
   dishAllowed, cartTotal, cartHash, haversineKm, travelMinutes, createConfirmation, verifyPassword,
@@ -17,6 +18,7 @@ import {
 const app=express();
 app.use(cors());
 app.use(express.json());
+const databasePool=createDatabasePool();
 
 type AuthRequest=Request & { userId?:string };
 function bearer(req:Request) {
@@ -37,7 +39,15 @@ const cityPoints:Record<string,{lat:number;lng:number}>={
   Hyderabad:{lat:17.385,lng:78.4867}, Chennai:{lat:13.0827,lng:80.2707}, Pune:{lat:18.5204,lng:73.8567}
 };
 
-app.get("/api/health",(_req,res)=>res.json({ok:true}));
+app.get("/api/health",async(_req,res)=>{
+  if(!databasePool){res.json({ok:true,database:"not configured"});return;}
+  try{
+    await databasePool.query("select 1");
+    res.json({ok:true,database:"connected"});
+  }catch(error:any){
+    res.status(503).json({ok:false,database:"unavailable",error:String(error?.message||error)});
+  }
+});
 
 app.post("/api/eval/token",(req,res)=>{
   const profile=req.body as Profile;
