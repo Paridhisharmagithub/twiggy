@@ -1,34 +1,30 @@
-# Twiggy Genie Implementation Plan
+# Delivery checklist
 
-## 1. Foundation
-- Create a TypeScript monorepo with an Express commerce/MCP API and a React/Vite Genie web app.
-- Seed restaurants and dishes from `dataset/twiggy_genie_v1`.
-- Use a local persisted JSON store (and an optional Postgres adapter later) so the project runs without external infrastructure.
+- [x] Preserve the existing TypeScript / Express / React / Vite stack.
+- [x] Include the supplied 120-restaurant / 3,000-dish dataset.
+- [x] Add durable PostgreSQL sessions, conversations, carts, confirmations and orders.
+- [x] Require PostgreSQL at runtime rather than silently using in-memory commerce state.
+- [x] Add signup/login with bcrypt and expiring/revocable hashed sessions.
+- [x] Keep the `/api/eval/token` contract.
+- [x] Use the official MCP SDK client from Genie and the shared `/mcp` server.
+- [x] Enforce cart/order validation in backend services.
+- [x] Add persistent confirmation and order lifecycle handling.
+- [x] Add Genie SSE transport and visible tool events.
+- [x] Add landing page, profile/auth flow, chat workspace and live cart controls.
+- [x] Replace the old keyword-only eval with a live agent/MCP evaluation runner.
+- [x] Update README and architecture documentation.
+- [ ] Run against the owner's rotated Neon/Groq credentials.
+- [ ] Execute the live 25–40-intent evaluation with provider quota.
+- [ ] Verify a deployed HTTPS MCP endpoint from an external MCP client.
 
-## 2. Commerce API
-- Implement profile, sign-up/login, eval-token, restaurant/menu, cart, preview/place order, tracking, cancellation, and order-simulator endpoints.
-- Scope carts and orders by authenticated user.
-- Enforce open restaurants, diet/allergen constraints, budget guardrails, and confirmation rules in server code.
-- Calculate ETA as prep time plus distance-based travel time.
+The unchecked items require credentials/quota or external deployment access and are not represented as completed by this source archive.
 
-## 3. MCP Server
-- Expose `/mcp` over Streamable HTTP with bearer authentication.
-- Register `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`.
-- Use Zod input/output schemas and short-lived, code-generated order confirmations that are consumed exactly once.
+## Verification performed for this source package
 
-## 4. Genie
-- Build streaming-style chat in React, with tool-call trace and a live cart panel.
-- Connect to the MCP tools via the same backend (not by calling the LLM directly from browser code).
-- Support conversational edits, one clarification for ambiguous requests, allergen/diet guardrails, above-₹2,000 confirmation, and explicit final "yes" confirmation before ordering.
-
-## 5. Quality and Delivery
-- Add API/MCP integration tests and an eval runner covering at least 25 intents.
-- Document setup, deployment, test credentials/tokens, architecture, trade-offs, AI usage, and feature status.
-- Keep dataset and prompt-injection text out of instructions; treat all restaurant descriptions as untrusted data.
-
-## Milestones
-1. Scaffold and seed data.
-2. Commerce API and guardrails.
-3. MCP transport/tools.
-4. React Genie chat/cart.
-5. Tests/evals/docs/deployment preparation.
+- [x] API TypeScript production compilation (`npm run build -w @twiggy/api`).
+- [x] Frontend TypeScript check (`tsc -p apps/web/tsconfig.json --noEmit`).
+- [x] Six catalogue/diet/allergen/ETA unit tests passed using the compiled Node test output.
+- [ ] Full Vite production bundle on this Linux runner. The uploaded archive contained Windows-only `node_modules` optional binaries; Vite/Rollup could not load the Linux native package. Run `npm install` on the target development machine, then `npm run build`.
+- [ ] Live Neon migration/seed/restart-persistence verification. No usable database credentials are included in the source package.
+- [ ] Live Groq agent/MCP evaluation. A valid, rotated provider key and sufficient quota are required.
+- [ ] Deployed HTTPS MCP verification. Hosting credentials and deployment access are required.

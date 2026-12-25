@@ -3,5 +3,8 @@
 !.env.example
 node_modules/
 dist/
-.neon
 *.tsbuildinfo
+.neon
+coverage/
+*.log
+.DS_Store

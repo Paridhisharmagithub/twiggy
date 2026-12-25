@@ -8,7 +8,9 @@
     "dev": "concurrently -n api,web -c cyan,magenta \"npm run dev -w @twiggy/api\" \"npm run dev -w @twiggy/web\"",
     "build": "npm run build -w @twiggy/api && npm run build -w @twiggy/web",
     "test": "npm run test -w @twiggy/api",
-    "eval": "npm run eval -w @twiggy/api"
+    "eval": "npm run eval -w @twiggy/api",
+    "db:migrate": "npm run db:migrate -w @twiggy/api",
+    "db:seed": "npm run db:seed -w @twiggy/api"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

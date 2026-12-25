@@ -7,7 +7,8 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "db:migrate": "tsx src/migrate.ts",
-    "test": "tsx --test test/store.test.ts",
+    "db:seed": "tsx src/seed.ts",
+    "test": "tsx --test test/store.test.ts test/catalogue.test.ts",
     "eval": "tsx src/eval.ts"
   },
   "dependencies": {
@@ -19,7 +20,7 @@
     "dotenv": "^18.0.10",
     "express": "^5.1.0",
     "pg": "^8.23.1",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

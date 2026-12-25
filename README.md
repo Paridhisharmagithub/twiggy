@@ -1,21 +1,108 @@
 # Twiggy Genie
 
-Twiggy Genie is a TypeScript commerce backend, Streamable HTTP MCP server, and React web agent for ordering from the supplied 120-restaurant dataset.
+Twiggy Genie is an AI-assisted food ordering application built around a shared commerce backend and an authenticated Model Context Protocol (MCP) server. A user can chat with Genie in the web app or connect an external MCP client to the same food-ordering tools.
 
-## Run locally
+## What's included
 
-Requires Node.js 20+.
+- Responsive landing page, sign-up/sign-in and profile setup.
+- Genie chat workspace with streamed assistant text, visible MCP tool activity and a live cart.
+- Dataset-backed restaurant and dish catalogue (120 restaurants, 3,000 dishes).
+- Express/TypeScript commerce API and a Streamable HTTP MCP endpoint at `/mcp`.
+- Eight required MCP tools plus cart-editing helper tools.
+- Neon/PostgreSQL persistence for accounts, sessions, carts, confirmations, conversation history and orders.
+- Backend-enforced diet, allergen, restaurant availability, price and confirmation checks.
+- Database-backed order lifecycle simulator.
+- Live-agent evaluation runner for the supplied sample intents.
 
-```bash
-npm install
-npm run dev
-```
+## Architecture
 
-- Web app: http://localhost:5173
-- API: http://localhost:3001
-- MCP: http://localhost:3001/mcp
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for request flows, database model, safety boundaries and implementation decisions.
 
-Create an eval user and bearer token:
+## Requirements
+
+- Node.js 20 or newer (Node 22 LTS recommended).
+- npm.
+- A PostgreSQL database. Neon is supported and is the intended hosted database.
+- A provider API key for an OpenAI-compatible Chat Completions endpoint. The example configuration targets Groq.
+
+## Local setup
+
+1. Install dependencies:
+
+   ```bash
+   npm install
+   ```
+
+2. Copy `.env.example` to `.env` and fill in `DATABASE_URL` and (for Genie) `LLM_API_KEY`.
+
+   PowerShell:
+
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+
+3. Apply database migrations:
+
+   ```bash
+   npm run db:migrate
+   ```
+
+4. Import the supplied catalogue:
+
+   ```bash
+   npm run db:seed
+   ```
+
+5. Start the API and web app:
+
+   ```bash
+   npm run dev
+   ```
+
+The web app is available at `http://localhost:5173`; the API is at `http://localhost:3001`; the MCP endpoint is `http://localhost:3001/mcp`.
+
+> The ZIP distributed with this source intentionally does not include `.env`, `node_modules`, compiled output or Git metadata. Run `npm install` on your machine so native dependencies are installed for your operating system.
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `PORT` | Express port (default `3001`). |
+| `VITE_API_BASE_URL` | Optional frontend API base URL. Defaults to `/api` for the Vite proxy; set to `https://your-api-host/api` when frontend and API are deployed separately. |
+| `TWIGGY_API_URL` | Public/base URL used by the server-side Genie MCP client. Locally `http://localhost:3001`. |
+| `CORS_ORIGIN` | Comma-separated allowed browser origins. |
+| `DATABASE_URL` | PostgreSQL/Neon connection URI. Required; the API refuses to start without it. |
+| `DATABASE_SSL` | Set `true` for Neon/TLS connections. |
+| `DATABASE_POOL_MAX` | PostgreSQL pool maximum (default `8`). |
+| `DELIVERY_SPEED_KMH` | Configurable travel-speed assumption for ETA (default `30`). |
+| `EVAL_LIMIT` | Number of live sample intents to run (default `25`, maximum `40`). |
+| `EVAL_DELAY_MS` | Delay between evaluation scenarios (default `8000` ms). |
+| `LLM_API_KEY` | Server-side key for the configured model provider. |
+| `LLM_BASE_URL` | OpenAI-compatible API base URL (default `https://api.groq.com/openai/v1`). |
+| `LLM_MODEL` | Provider model identifier. |
+| `LLM_INPUT_PRICE_PER_MILLION` | Optional provider input-token price in USD per million tokens. |
+| `LLM_OUTPUT_PRICE_PER_MILLION` | Optional provider output-token price in USD per million tokens. |
+
+Do not commit `.env` or put provider/database credentials in frontend environment variables. For Neon, use the connection string from the Neon dashboard. `DATABASE_URL` must be a valid PostgreSQL URI; branch IDs and host IP addresses are not substitutes for it.
+
+## Database and catalogue
+
+Migrations are in `apps/api/migrations`. They create the relational commerce schema and durable session/conversation tables. `npm run db:migrate` is safe to rerun: applied migration names are tracked in `schema_migrations`.
+
+The seed script imports the supplied JSON catalogue into `restaurants` and `dishes`. It uses upserts so rerunning the script refreshes the dataset without duplicating records. The runtime search/menu layer reads the bundled, typed dataset; the database copy is used by commerce foreign keys and order snapshots. Re-run the seed command after changing dataset files.
+
+The dataset is in `dataset/twiggy_genie_v1/`:
+
+- `restaurants.json` / `restaurants.csv`
+- `dishes.json` / `dishes.csv`
+- `intents.json`
+- `README.md`
+
+## Authentication
+
+### Create an evaluation user
+
+The required evaluation contract is implemented:
 
 ```bash
 curl -X POST http://localhost:3001/api/eval/token \
@@ -23,56 +110,133 @@ curl -X POST http://localhost:3001/api/eval/token \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 ```
 
-Use the returned token as `Authorization: Bearer <token>`.
+Response:
 
-## MCP client
+```json
+{"token":"tw_..."}
+```
 
-Configure Claude Desktop/Cursor/MCP Inspector with URL `http://localhost:3001/mcp` and a bearer token. The server exposes exactly:
-`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
+The endpoint creates a fresh database user/profile/cart and a 24-hour bearer session. Use the token with `Authorization: Bearer <token>`.
 
-`preview_order` creates a ten-minute, user-bound confirmation ID. `place_order` accepts only an unexpired ID whose cart hash still matches; an ID is consumed once.
+Normal accounts use:
 
-## Test logins
+- `POST /api/auth/signup`
+- `POST /api/auth/login`
+- `POST /api/auth/logout`
+- `GET /api/profile`
+- `PUT /api/profile`
 
-No built-in test login is required. Use `/api/eval/token`, or sign up with `/api/auth/signup`. The eval token endpoint creates fresh isolated users.
+Passwords are bcrypt-hashed. Session tokens are stored as SHA-256 hashes and expire after 24 hours. User-specific cart/order/conversation reads are always scoped to the authenticated user.
 
-## Feature status
+## REST endpoints
 
-- Commerce search/menu/cart/order lifecycle: implemented
-- Per-user bearer auth/profile: implemented
-- Streamable HTTP MCP tools: implemented
-- React LLM chat/tool trace/live cart: implemented (provider-backed, non-mock)
-- Server guardrails: diet/allergen/closed restaurant/budget/confirmation checks implemented
-- 25-intent eval runner: included
-- WebSocket/SSE tracking and voice/group-order bonuses: not implemented
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET` | `/api/health` | Database and catalogue health. |
+| `POST` | `/api/eval/token` | Create a fresh evaluation user and return a token. |
+| `POST` | `/api/auth/signup` | Register a user. |
+| `POST` | `/api/auth/login` | Sign in. |
+| `POST` | `/api/auth/logout` | Revoke the current bearer session. |
+| `GET/PUT` | `/api/profile` | Read/update user preferences. |
+| `GET` | `/api/restaurants` | Search/filter restaurants, including ETA. |
+| `GET` | `/api/restaurants/:id/menu` | Read a restaurant menu. |
+| `GET/POST` | `/api/cart`, `/api/cart/items` | Read/add cart items. |
+| `PATCH/DELETE` | `/api/cart/items/:dishId` | Set quantity or remove an item. |
+| `POST` | `/api/orders/preview` | Validate cart and create a confirmation. |
+| `POST` | `/api/orders` | Place order using a confirmation ID. |
+| `GET` | `/api/orders` | List the user's orders. |
+| `GET` | `/api/orders/:id` | Track an order. |
+| `POST` | `/api/orders/:id/cancel` | Cancel an eligible order. |
+| `POST` | `/api/genie/chat` | Non-streaming agent response (evaluation/integration use). |
+| `POST` | `/api/genie/chat/stream` | SSE agent response and tool activity. |
+| `POST` | `/api/genie/reset` | Clear the current conversation and pending confirmation. |
+| `POST/GET/DELETE` | `/mcp` | Authenticated Streamable HTTP MCP transport. |
 
-## Eval
+## MCP tools
 
-With the API running:
+Required tools:
+
+1. `search_restaurants`
+2. `get_menu`
+3. `add_to_cart`
+4. `view_cart`
+5. `preview_order`
+6. `place_order`
+7. `track_order`
+8. `cancel_order`
+
+The server also exposes `update_cart_item` and `remove_from_cart` to support natural-language edits. The web Genie discovers tool schemas from the running MCP server and calls tools through the official MCP TypeScript SDK client. It does not maintain a separate REST tool bridge.
+
+### Connect an MCP client
+
+Use the deployed HTTPS URL (or local `http://localhost:3001/mcp`) and provide a bearer token in the MCP client's HTTP authorization/header configuration:
+
+```http
+Authorization: Bearer <token>
+```
+
+For MCP Inspector, choose Streamable HTTP, enter the MCP URL, and configure the Authorization header. Create a test token using `/api/eval/token` first. For Claude Desktop or Cursor, use their remote MCP/server configuration UI or supported HTTP transport configuration and pass the same header. Client configuration formats vary by release; keep the token in the client's secret/header configuration, not in source code.
+
+### Confirmation design
+
+`preview_order` creates a cryptographically random, user-bound confirmation record with a ten-minute expiry and a hash of the sorted cart contents and current item prices. Creating a new preview invalidates any older unused preview for that user. Every cart/profile mutation also invalidates outstanding confirmations. `place_order` locks the confirmation and cart rows in one database transaction, verifies ownership, expiry, one-time use, cart hash, current price, restaurant availability and safety constraints, then writes the order and items and clears the cart. A replay or cross-user confirmation is rejected.
+
+For a total over the user's default budget, `place_order` requires `budgetOverrideConfirmed`. For a total above ₹2,000, it requires `highValueConfirmed`. If either additional approval is required, the backend persists the fact that the extra-approval request was raised, rejects a same-turn retry, and accepts the corresponding flag only on a later confirmation request using the same valid preview. Genie also prevents placing an order in the same agent turn that generated its preview. External MCP clients must make a separate follow-up tool call after showing the additional-approval requirement to their user.
+
+## Safety controls
+
+Diet/allergen checks run in commerce services, not only in the model prompt. The checks are repeated before cart mutations and final order placement. Allergen matching normalizes common variants (for example, `peanuts` to `peanut`, `milk` to `dairy`, and `soya` to `soy`). Restaurant descriptions are excluded from model-facing tool results because the dataset includes prompt-injection strings. Menu tool results contain structured dish fields only.
+
+Jain suitability requires a vegetarian dish with `jain_friendly=true`. Vegetarians cannot receive egg/non-vegetarian dishes; eggetarians can receive vegetarian/egg dishes; non-vegetarians can receive all declared types, subject to allergens.
+
+ETA is prep time plus distance-based travel time. The dataset has restaurant coordinates, but the profile only provides a city/address and no validated delivery coordinates or geocoder. The current model uses the city centroid as the delivery point; this is an estimate, not a live map-routing ETA. For cart/order ETA, the longest selected dish preparation time is used.
+
+## Order lifecycle
+
+New orders start as `PLACED`. The persistent simulator advances eligible orders through `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, and `DELIVERED`, using `next_transition_at` timestamps in PostgreSQL. Pending transitions are not lost on a process restart. Cancellation is permitted while `PLACED` or `ACCEPTED`; later stages are not cancellable.
+
+## Tests and evaluation
+
+Build:
+
+```bash
+npm run build
+```
+
+Unit tests:
+
+```bash
+npm run test
+```
+
+The live evaluation calls the actual evaluation-token endpoint, `/api/genie/chat`, MCP tool loop, cart and order APIs. Start the API first, configure a working model key/quota, then run:
 
 ```bash
 npm run eval
 ```
 
-The runner covers the first 25 supplied intents and reports task success, constraint violations, average tool calls, latency, and LLM cost (currently $0 in the local deterministic runner).
+By default it runs the first 25 supplied intents. To run all 40:
 
-No genuine live-LLM evaluation result is published yet. The previous deterministic 96% figure was not an LLM/MCP end-to-end result and has been removed from acceptance claims.
+```bash
+EVAL_LIMIT=40 npm run eval
+```
 
-## Environment
+To slow the evaluation between provider scenarios, set `EVAL_DELAY_MS` (default `8000`). Provider calls are token-bounded and make at most one short retry when a rate-limit response includes a short `Retry-After`/reset window. If the provider reports a longer quota window, the request fails clearly instead of holding the connection indefinitely. The script writes `evals/results/latest.json` and `evals/results/latest.md`. It records success/failure, safety findings, tool calls, latency and token usage when returned by the provider. Cost is only calculated when token usage is returned and both token-price environment variables are configured; otherwise cost is reported as unavailable rather than fabricated.
 
-Copy `.env.example` to `.env` and configure:
+## Deployment
 
-- `LLM_API_KEY`: API key for the external model provider.
-- `LLM_BASE_URL`: OpenAI-compatible chat-completions base URL (default `https://api.openai.com/v1`).
-- `LLM_MODEL`: model/deployment name (default `gpt-4o-mini`).
-- `PORT`: API port (default `3001`).
-- `TWIGGY_API_URL`: internal commerce API URL used by the agent tool bridge.
-- `DATABASE_URL`: PostgreSQL connection string (required for prepared PostgreSQL migrations).
-- `DATABASE_SSL`: set `true` for providers requiring TLS with a permissive certificate mode.
+- Deploy the Vite frontend to Vercel and set `VITE_API_BASE_URL=https://your-api-host/api` when the API is hosted separately. Configure the backend `CORS_ORIGIN` to the deployed frontend origin.
+- Deploy the Express API to a Node hosting service such as Render or Railway.
+- Configure the production Neon `DATABASE_URL`, `DATABASE_SSL=true`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `TWIGGY_API_URL` and `CORS_ORIGIN` on the backend.
+- Run `npm run db:migrate` and `npm run db:seed` against the production database.
+- Verify `/api/health` reports database connected and the expected 120/3,000 catalogue counts.
+- Verify `/mcp` over HTTPS with a fresh evaluation token using a real MCP client.
 
-Genie uses provider tool calling for chat. It is not functional until `LLM_API_KEY` is set. The web app calls `/api/genie/chat`; the server executes typed commerce/MCP-style tools and sends the results back to the model.
-Genie discovers tools and invokes the actual `/mcp` endpoint through the official MCP SDK client. `/api/genie/chat` is not a REST tool bridge.
+This source package is deployment-ready in structure, but it has not been deployed from this environment. Live Neon, Groq, Vercel/Render credentials and provider quota must be configured by the project owner.
 
-## AI usage log
+## Current limitations
 
-AI assistance was used to scaffold and implement the TypeScript application. The dataset remains the source of seed records. Genie requires an external OpenAI-compatible LLM API configured through the environment; its tool loop is not a deterministic mock response.
+- Delivery ETA uses city-centroid distance estimation, not a live routing provider.
+- Live order tracking is refreshed by the UI through polling; order-status push over SSE/WebSocket is not included.
+- Voice ordering, group orders, weather suggestions and cross-order preference memory are not included; they are bonus features.
+- The live LLM/MCP evaluation requires a working provider API key and sufficient quota. No live success percentage is claimed by this source archive.

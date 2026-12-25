@@ -1,0 +1,1 @@
+Evaluation reports are generated here by `npm run eval` after configuring a live provider key/quota and starting the API. Generated JSON/Markdown reports are intentionally not included until an actual run has been performed.
