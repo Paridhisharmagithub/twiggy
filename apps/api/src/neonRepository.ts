@@ -190,20 +190,20 @@ export async function clearCart(pool: Pool, userId: string, client?: PoolClient)
   }
 }
 
-export async function saveConversation(pool: Pool, userId: string, history: ChatMessage[], pendingConfirmationId: string | null) {
+export async function saveConversation(pool: Pool, userId: string, history: ChatMessage[], pendingConfirmationId: string | null, state: unknown = {}) {
   await pool.query(
-    `INSERT INTO user_conversations(user_id,history,pending_confirmation_id,updated_at)
-     VALUES($1,$2::jsonb,$3,now()) ON CONFLICT(user_id) DO UPDATE SET history=EXCLUDED.history,
-     pending_confirmation_id=EXCLUDED.pending_confirmation_id,updated_at=now()`,
-    [userId, JSON.stringify(history.slice(-20)), pendingConfirmationId]
+    `INSERT INTO user_conversations(user_id,history,pending_confirmation_id,state,updated_at)
+     VALUES($1,$2::jsonb,$3,$4::jsonb,now()) ON CONFLICT(user_id) DO UPDATE SET history=EXCLUDED.history,
+     pending_confirmation_id=EXCLUDED.pending_confirmation_id,state=EXCLUDED.state,updated_at=now()`,
+    [userId, JSON.stringify(history.slice(-20)), pendingConfirmationId, JSON.stringify(state)]
   );
 }
 
 export async function loadConversation(pool: Pool, userId: string) {
-  const result = await pool.query("SELECT history,pending_confirmation_id FROM user_conversations WHERE user_id=$1", [userId]);
-  if (!result.rowCount) return { history: [] as ChatMessage[], pendingConfirmationId: null as string | null };
+  const result = await pool.query("SELECT history,pending_confirmation_id,state FROM user_conversations WHERE user_id=$1", [userId]);
+  if (!result.rowCount) return { history: [] as ChatMessage[], pendingConfirmationId: null as string | null, state: {} as Record<string, unknown> };
   const row = result.rows[0];
-  return { history: (row.history ?? []) as ChatMessage[], pendingConfirmationId: row.pending_confirmation_id as string | null };
+  return { history: (row.history ?? []) as ChatMessage[], pendingConfirmationId: row.pending_confirmation_id as string | null, state: (row.state ?? {}) as Record<string, unknown> };
 }
 
 export async function createConfirmation(pool: Pool, userId: string, snapshot: Array<{ dishId: string; quantity: number; pricePaise: number }>, cartHash: string) {

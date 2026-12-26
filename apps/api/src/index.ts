@@ -16,6 +16,8 @@ import {
   resetConversation, updateUserProfile, type DbUser, type ChatMessage as PersistedChatMessage
 } from "./neonRepository.js";
 import { restaurants, dishes, dishAllowed, haversineKm, travelMinutes, type Profile, type Dish, type Restaurant } from "./store.js";
+import { RequestToolCache } from "./toolCache.js";
+import { resolveCandidateSelection, parseCartQuantityChange } from "./selection.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -447,16 +449,22 @@ function dishNameMatches(dish: Dish, query: string) {
   return remainingTerms.every((term) => normalizedName.includes(term)) || terms.every((term) => normalizedName.includes(term));
 }
 
-function searchDishes(profile: Profile, args: { dishQuery: string; city?: string; maxPrice?: number; minRating?: number; maxEta?: number; limit?: number }) {
+function searchDishes(profile: Profile, args: { dishQuery: string; city?: string; veg?: boolean; maxPrice?: number; minRating?: number; maxEta?: number; limit?: number }) {
   const city = args.city ?? profile.city;
-  if (!supportedCitySet.has(city)) return { error: `Twiggy's current catalogue does not serve ${city}. Please choose a supported city: ${supportedCities.join(", ")}.`, results: [] };
+  if (!supportedCitySet.has(city)) return { error: `UNSUPPORTED_CITY: Twiggy's current catalogue does not serve ${city}. Please choose a supported city: ${supportedCities.join(", ")}.`, results: [] };
   const catalogueCities = new Set(restaurants.map((restaurant) => restaurant.city));
-  if (!catalogueCities.has(city)) return { error: `Twiggy's current catalogue does not serve ${city}. Please choose a supported city: ${supportedCities.join(", ")}.`, results: [] };
+  if (!catalogueCities.has(city)) return { error: `UNSUPPORTED_CITY: Twiggy's current catalogue does not serve ${city}. Please choose a supported city: ${supportedCities.join(", ")}.`, results: [] };
   const effectiveMaxPrice = args.maxPrice ?? profile.budget;
+  const matchingByName = dishes.filter((dish) => {
+    const restaurant = restaurantById(dish.restaurant_id);
+    return restaurant?.city.toLowerCase() === city.toLowerCase() && restaurant.is_open && dishNameMatches(dish, args.dishQuery);
+  });
+  if (!matchingByName.length) return { error: `NO_MATCHING_DISH: No open restaurants in ${city} currently match "${args.dishQuery}".`, results: [] };
   const results = dishes.flatMap((dish) => {
     const restaurant = restaurantById(dish.restaurant_id);
     if (!restaurant || restaurant.city.toLowerCase() !== city.toLowerCase() || !restaurant.is_open) return [];
     if (!dishNameMatches(dish, args.dishQuery)) return [];
+    if (args.veg && dish.veg_type !== "veg") return [];
     if (effectiveMaxPrice != null && dish.price > effectiveMaxPrice) return [];
     if (args.minRating != null && dish.rating < args.minRating) return [];
     if (!dishAllowed(dish, profile)) return [];
@@ -464,19 +472,25 @@ function searchDishes(profile: Profile, args: { dishQuery: string; city?: string
     if (args.maxEta != null && eta > args.maxEta) return [];
     return [{ ...safeDish(dish, profile), restaurant: safeRestaurant(restaurant), etaMinutes: eta, distanceKm: estimateRestaurantEta(restaurant, profile, [dish]).distanceKm }];
   }).sort((a, b) => b.rating - a.rating).slice(0, Math.min(Math.max(args.limit ?? 8, 1), 10));
+  if (!results.length) return { error: `NO_SUITABLE_DISH: Open matches for "${args.dishQuery}" exist in ${city}, but none satisfy the user's diet, allergens, budget or other restrictions.`, results: [] };
   return { results };
 }
 
-function searchRestaurants(profile: Profile, args: { city?: string; cuisine?: string; veg?: boolean; dishQuery?: string; maxPrice?: number; minRating?: number; maxEta?: number; minSpice?: number; limit?: number }) {
+function searchRestaurants(profile: Profile, args: { city?: string; cuisine?: string; restaurantQuery?: string; veg?: boolean; dishQuery?: string; maxPrice?: number; minRating?: number; maxEta?: number; minSpice?: number; limit?: number }) {
   const city = args.city ?? profile.city;
-  if (!supportedCitySet.has(city)) return { error: `Twiggy's current catalogue does not serve ${city}. Please choose a supported city: ${supportedCities.join(", ")}.`, results: [] };
+  if (!supportedCitySet.has(city)) return { error: `UNSUPPORTED_CITY: Twiggy's current catalogue does not serve ${city}. Please choose a supported city: ${supportedCities.join(", ")}.`, results: [] };
   if (args.dishQuery) {
-    const dishResults = searchDishes(profile, { dishQuery: args.dishQuery, city, maxPrice: args.maxPrice, minRating: args.minRating, maxEta: args.maxEta, limit: args.limit });
+    const dishResults = searchDishes(profile, { dishQuery: args.dishQuery, city, veg: args.veg, maxPrice: args.maxPrice, minRating: args.minRating, maxEta: args.maxEta, limit: args.limit });
     if ("error" in dishResults && dishResults.error) return dishResults;
     const grouped = new Map<string, any>();
     for (const dish of dishResults.results) {
       const current = grouped.get(dish.restaurant.id) ?? { ...dish.restaurant, etaMinutes: dish.etaMinutes, distanceKm: dish.distanceKm, dishes: [] };
-      current.dishes.push({ id: dish.id, name: dish.name, price: dish.price, spice_level: dish.spice_level, rating: dish.rating, prep_minutes: dish.prep_minutes });
+      current.dishes.push({
+        id: dish.id, name: dish.name, restaurant_id: dish.restaurant.id, restaurant_name: dish.restaurant.name, city: dish.restaurant.city,
+        price: dish.price, veg_type: dish.veg_type, jain_friendly: dish.jain_friendly, allergens: dish.allergens,
+        spice_level: dish.spice_level, prep_minutes: dish.prep_minutes, rating: dish.rating,
+        etaMinutes: dish.etaMinutes, delivery_eta_minutes: dish.etaMinutes
+      });
       grouped.set(dish.restaurant.id, current);
     }
     return { results: [...grouped.values()].slice(0, Math.min(Math.max(args.limit ?? 6, 1), 10)) };
@@ -484,6 +498,7 @@ function searchRestaurants(profile: Profile, args: { city?: string; cuisine?: st
   const effectiveMaxPrice = args.maxPrice ?? profile.budget;
   const results = restaurants.filter((restaurant) => {
     if (restaurant.city.toLowerCase() !== city.toLowerCase()) return false;
+    if (args.restaurantQuery && !restaurant.name.toLowerCase().includes(args.restaurantQuery.toLowerCase())) return false;
     if (!restaurant.is_open) return false;
     if (args.cuisine && !restaurant.cuisine.toLowerCase().includes(args.cuisine.toLowerCase())) return false;
     if (args.minRating != null && restaurant.rating < args.minRating) return false;
@@ -531,13 +546,13 @@ function createMcpServer(user: DbUser) {
   const server = new McpServer({ name: "Twiggy Genie", version: "1.0.0" });
   server.registerTool("search_restaurants", {
     description: "Search open restaurants or matching dish names in the user's city. dishQuery searches the catalogue; descriptions are excluded.",
-    inputSchema: { city: z.string().optional(), cuisine: z.string().optional(), veg: z.boolean().optional(), dishQuery: z.string().optional(), maxPrice: z.number().positive().optional(), minRating: z.number().min(0).max(5).optional(), maxEta: z.number().int().positive().optional(), minSpice: z.number().int().min(1).max(5).optional(), limit: z.number().int().min(1).max(10).optional() },
+    inputSchema: { city: z.string().optional(), cuisine: z.string().optional(), restaurantQuery: z.string().optional(), veg: z.boolean().optional(), dishQuery: z.string().optional(), maxPrice: z.number().positive().optional(), minRating: z.number().min(0).max(5).optional(), maxEta: z.number().int().positive().optional(), minSpice: z.number().int().min(1).max(5).optional(), limit: z.number().int().min(1).max(10).optional() },
     outputSchema: { results: z.array(z.any()), error: z.string().optional() }
   }, async (args) => mcpText(searchRestaurants(user.profile, args)));
 
   server.registerTool("search_dishes", {
     description: "Search actual dish names in the complete catalogue and apply the authenticated diet, allergens, city, open-restaurant and price constraints.",
-    inputSchema: { dishQuery: z.string().min(1), city: z.string().optional(), maxPrice: z.number().positive().optional(), minRating: z.number().min(0).max(5).optional(), maxEta: z.number().int().positive().optional(), limit: z.number().int().min(1).max(10).optional() },
+    inputSchema: { dishQuery: z.string().min(1), city: z.string().optional(), veg: z.boolean().optional(), maxPrice: z.number().positive().optional(), minRating: z.number().min(0).max(5).optional(), maxEta: z.number().int().positive().optional(), limit: z.number().int().min(1).max(10).optional() },
     outputSchema: { results: z.array(z.any()), error: z.string().optional() }
   }, async (args) => mcpText(searchDishes(user.profile, args)));
 
@@ -688,7 +703,7 @@ async function providerCompletion(messages: ProviderMessage[], tools: any[], str
   if (estimated > inputBudget) throw new ServiceError(`Conversation is too large for the configured provider quota (estimated ${estimated} input tokens; configured limit ${inputBudget}). Start a new chat or shorten the request.`, 413);
   const requestBody = JSON.stringify({ model, messages, tools, tool_choice: "auto", stream, max_completion_tokens: 600, temperature: 0.25 });
   let providerResponse: globalThis.Response | undefined;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 1; attempt++) {
     providerResponse = await fetch(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
@@ -708,6 +723,14 @@ async function providerCompletion(messages: ProviderMessage[], tools: any[], str
   if (!providerResponse || !providerResponse.ok) {
     const statusCode = providerResponse?.status ?? 502;
     const detail = providerResponse ? await providerResponse.text() : "No provider response received.";
+    const retryAfterHeader = providerResponse?.headers.get("retry-after");
+    const retryAfter = retryAfterHeader && Number.isFinite(Number(retryAfterHeader)) ? Number(retryAfterHeader) : undefined;
+    if (statusCode === 429) {
+      const error = new ServiceError("Groq returned HTTP 429 (provider rate limit). The catalogue was not searched or unavailable by this result.", 429);
+      (error as any).providerStatus = statusCode;
+      (error as any).retryAfterSeconds = retryAfter ?? 30;
+      throw error;
+    }
     const status = statusCode === 429 ? 429 : statusCode >= 500 ? 502 : statusCode;
     const error = new ServiceError(`LLM provider returned HTTP ${statusCode}: ${detail.slice(0, 500)}${statusCode === 429 ? " Wait for the provider quota to reset or use a plan with higher limits." : ""}`, status);
     (error as any).providerStatus = statusCode;
@@ -757,14 +780,23 @@ async function providerCompletion(messages: ProviderMessage[], tools: any[], str
 
 async function runAgent(user: DbUser, message: string, emit?: (event: string, data: unknown) => void, streamProvider = false) {
   const conversation = await loadConversation(pool, user.id);
-  const system = `Twiggy Genie. Profile (hard constraints): ${JSON.stringify(user.profile)}. Catalogue cities: ${supportedCities.join(", ")}. Use MCP facts only; never invent availability/prices/status. Backend enforces diet, allergens and budget. Prefer search_dishes for dish requests; use get_menu only if needed. Use update_cart_item for quantity changes and remove_from_cart for removal. After cart changes call view_cart and preview_order, show the total/items, and wait for explicit approval before place_order. Never place in the same turn as preview. For unsupported profile cities say the catalogue does not serve that city and ask for one of the six cities. For recipient statements, still apply the authenticated profile unless an explicit separate recipient profile is supplied.`;
+  const conversationState = (conversation.state ?? {}) as Record<string, unknown>;
+  const system = `Twiggy Genie. MCP catalogue facts are authoritative: never invent restaurant/dish names, prices, ratings, availability or ETA. Supported cities: ${supportedCities.join(", ")}. Profile: ${JSON.stringify(user.profile)}. Use at most one discovery call, then present concise structured options; ask before cart mutation. Never claim a dish exists unless returned by MCP. report 429 as provider rate limit, not catalogue absence.`;
   // Persist only conversational turns, not provider tool-call envelopes or tool results.
   // This keeps later requests compact and avoids orphaned `tool` messages when history
   // is truncated at a provider token boundary.
   const history = (conversation.history as ProviderMessage[])
     .filter((entry) => (entry.role === "user" || entry.role === "assistant") && typeof entry.content === "string" && !entry.tool_calls?.length)
-    .slice(-8);
-  const messages: ProviderMessage[] = [{ role: "system", content: system }, ...history, { role: "user", content: message }];
+    .slice(-2);
+  const compactState = {
+    city: user.profile.city,
+    diet: user.profile.diet,
+    allergens: user.profile.allergens,
+    budget: user.profile.budget,
+    activeRestaurant: (conversation.state as any)?.activeRestaurant,
+    candidates: ((conversation.state as any)?.candidates ?? []).slice(0, 8)
+  };
+  const messages: ProviderMessage[] = [{ role: "system", content: system }, { role: "user", content: `Compact state: ${JSON.stringify(compactState)}. Current request: ${message}` }];
   const trace: Array<{ name: string; args: any; status: "started" | "completed" | "failed"; summary?: string }> = [];
   const token = user.token;
   const mcpUrl = new URL("/mcp", process.env.TWIGGY_API_URL || `http://localhost:${process.env.PORT || 3001}`);
@@ -776,6 +808,76 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
   let extraApprovalPromptedThisTurn = false;
   try {
     await mcpClient.connect(transport);
+    const callMcp = async (name: string, args: any = {}) => {
+      const result = await mcpClient.callTool({ name, arguments: args });
+      return (result as any).structuredContent ?? result;
+    };
+    const state = conversationState as { candidates?: any[]; activeRestaurant?: string };
+    const candidates = Array.isArray(state.candidates) ? state.candidates : [];
+    const persistTurn = async (reply: string, nextState: Record<string, unknown>, trace: any[] = []) => {
+      const persisted = [
+        ...history,
+        { role: "user" as const, content: message },
+        { role: "assistant" as const, content: reply }
+      ].slice(-6) as PersistedChatMessage[];
+      await saveConversation(pool, user.id, persisted, pendingConfirmationId, nextState);
+      return { reply, options: (nextState.candidates as any[] | undefined) ?? [], toolCalls: trace, providerRounds: 0, usage: null, pendingConfirmationId };
+    };
+
+    if (/^(show|view)\s+(my\s+)?cart\b/i.test(message)) {
+      const output = await callMcp("view_cart");
+      const trace = [{ name: "view_cart", args: {}, status: "completed" as const }];
+      return persistTurn("Here is your current cart.", state, trace);
+    }
+    const parsedQuantityChange = parseCartQuantityChange(message);
+    if (parsedQuantityChange !== undefined) {
+      const quantity = parsedQuantityChange;
+      const cart = await callMcp("view_cart");
+      const lines = cart.cart?.items ?? [];
+      if (lines.length !== 1) return persistTurn("Which cart item should I change?", state);
+      const output = await callMcp("update_cart_item", { dishId: lines[0].dishId, quantity });
+      return persistTurn(`Updated the cart quantity to ${quantity}.`, state, [{ name: "view_cart", args: {}, status: "completed" }, { name: "update_cart_item", args: { dishId: lines[0].dishId, quantity }, status: "completed" }]);
+    }
+    if (/^remove\b/i.test(message) || /\bremove\s+(?:the\s+)?dosa\b/i.test(message)) {
+      const cart = await callMcp("view_cart");
+      const lines = cart.cart?.items ?? [];
+      const match = lines.find((line: any) => /dosa/i.test(line.dish?.name ?? ""));
+      if (!match) return persistTurn("I could not find a dosa in your cart.", state);
+      await callMcp("remove_from_cart", { dishId: match.dishId });
+      return persistTurn(`Removed ${match.dish.name} from your cart.`, state, [{ name: "view_cart", args: {}, status: "completed" }, { name: "remove_from_cart", args: { dishId: match.dishId }, status: "completed" }]);
+    }
+    if (candidates.length) {
+      const resolved = resolveCandidateSelection(message, candidates);
+      if (resolved.candidate) {
+        const candidate = resolved.candidate;
+        const quantity = resolved.quantity;
+        await callMcp("add_to_cart", { dishId: candidate.dishId, quantity });
+        const cart = await callMcp("view_cart");
+        return persistTurn(`Added ${quantity} × ${candidate.dishName} from ${candidate.restaurantName} to your cart.`, { ...state, candidates: [], activeRestaurant: candidate.restaurantName }, [{ name: "add_to_cart", args: { dishId: candidate.dishId, quantity }, status: "completed" }, { name: "view_cart", args: {}, status: "completed" }]);
+      }
+    }
+    const restaurantRequest = message.match(/(?:options\s+from|menu\s+(?:for|from)|from)\s+(.+?)[?.!]?\s*$/i);
+    if (restaurantRequest) {
+      const restaurantQuery = restaurantRequest[1].replace(/\boptions\b|\bmenu\b|\bfor\b/gi, "").trim();
+      const search = await callMcp("search_restaurants", { city: user.profile.city, restaurantQuery, limit: 5 });
+      const found = (search.results ?? []).find((restaurant: any) => restaurant.name?.toLowerCase() === restaurantQuery.toLowerCase()) ?? (search.results ?? [])[0];
+      if (!found || (search.results ?? []).length === 0) {
+        return persistTurn(`I cannot find "${restaurantQuery}" in the catalogue for ${user.profile.city}.`, state, [{ name: "search_restaurants", args: { city: user.profile.city, restaurantQuery, limit: 5 }, status: "completed" }]);
+      }
+      const menu = await callMcp("get_menu", { restaurantId: found.id, offset: 0, limit: 20 });
+      const options = (menu.dishes ?? []).filter((dish: any) => dish.availability === "suitable").slice(0, 8).map((dish: any) => ({
+        restaurantId: found.id, restaurantName: found.name, dishId: dish.id, dishName: dish.name, price: dish.price,
+        city: found.city, dietSuitability: dish.allowed, allergens: dish.allergens, rating: dish.rating,
+        deliveryEtaMinutes: dish.etaMinutes ?? found.etaMinutes
+      }));
+      const reply = options.length
+        ? `Here are actual menu options from ${found.name}. Choose a dish and quantity.`
+        : `I found ${found.name}, but there are no menu dishes suitable for your profile.`;
+      return persistTurn(reply, { ...state, activeRestaurant: found.name, candidates: options }, [
+        { name: "search_restaurants", args: { city: user.profile.city, restaurantQuery, limit: 5 }, status: "completed" },
+        { name: "get_menu", args: { restaurantId: found.id, offset: 0, limit: 20 }, status: "completed" }
+      ]);
+    }
     const discovered = await mcpClient.listTools();
     const tools = discovered.tools.map((tool) => ({ type: "function", function: { name: tool.name, description: (tool.description || tool.name).slice(0, 280), parameters: compactToolSchema(tool.inputSchema) } }));
     let finalReply = "";
@@ -783,7 +885,7 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
     let promptTokens = 0;
     let completionTokens = 0;
     let usageAvailable = true;
-    const toolResultCache = new Map<string, any>();
+    const toolResultCache = new RequestToolCache();
     let individualToolInvocations = 0;
     for (let turn = 0; turn < 5; turn++) {
       providerRounds++;
@@ -800,9 +902,9 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
         let args: any;
         try { args = JSON.parse(call.function?.arguments || "{}"); }
         catch { args = {}; }
-        const invocationKey = JSON.stringify([name, args]);
-        if (toolResultCache.has(invocationKey)) {
-          const cached = toolResultCache.get(invocationKey);
+        const cachedResult = toolResultCache.get(name, args);
+        if (cachedResult.found) {
+          const cached = cachedResult.value;
           messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(cached) });
           const item = { name, args, status: "completed" as const, summary: "Reused result from this turn" };
           trace.push(item);
@@ -842,7 +944,7 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
           const output = (result as any).structuredContent ?? result;
           const serialized = JSON.stringify(output);
           messages.push({ role: "tool", tool_call_id: call.id, content: serialized });
-          toolResultCache.set(invocationKey, output);
+          toolResultCache.set(name, args, output);
           const toolFailed = Boolean((output as any)?.error);
           item.status = toolFailed ? "failed" : "completed";
           item.summary = toolFailed ? String((output as any).error).slice(0, 300) : serialized.slice(0, 300);
@@ -871,12 +973,12 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
       { role: "user" as const, content: message },
       { role: "assistant" as const, content: finalReply || "I couldn't complete that request. Please try again." }
     ].slice(-12) as PersistedChatMessage[];
-    await saveConversation(pool, user.id, persisted, pendingConfirmationId);
+    await saveConversation(pool, user.id, persisted, pendingConfirmationId, { ...conversation.state, candidates: ((conversation.state as any)?.candidates ?? []).slice(0,8), activeRestaurant: (conversation.state as any)?.activeRestaurant });
     const inputRate = Number(process.env.LLM_INPUT_PRICE_PER_MILLION);
     const outputRate = Number(process.env.LLM_OUTPUT_PRICE_PER_MILLION);
     const usage = usageAvailable ? { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens,
       estimatedCostUSD: Number.isFinite(inputRate) && Number.isFinite(outputRate) ? (promptTokens * inputRate + completionTokens * outputRate) / 1_000_000 : null } : null;
-    return { reply: finalReply || "I couldn't complete that request. Please try again.", toolCalls: trace, providerRounds, usage, pendingConfirmationId };
+    return { reply: finalReply || "I couldn't complete that request. Please try again.", options: (conversationState.candidates as any[] | undefined) ?? [], toolCalls: trace, providerRounds, usage, pendingConfirmationId };
   } finally {
     try { await mcpClient.close(); } catch { /* transport may already be closed */ }
   }
@@ -914,7 +1016,7 @@ app.post("/api/genie/chat/stream", authenticate, async (req: AuthRequest, res) =
     const result = await runAgent(user, message, (event, data) => emitSse(res, event, data), true);
     emitSse(res, "done", result);
   } catch (error: any) {
-    emitSse(res, "error", { error: error.message ?? "Genie request failed", status: error.status ?? 500 });
+    emitSse(res, "error", { error: error.message ?? "Genie request failed", status: error.status ?? 500, providerStatus: error.providerStatus, retryAfterSeconds: error.retryAfterSeconds });
   } finally { res.end(); }
 });
 

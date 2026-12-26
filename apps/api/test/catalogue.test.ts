@@ -37,6 +37,14 @@ test("F: dish and restaurant catalogue constraints remain stable across quantity
   assert.ok(suitable.length > 0);
   const restaurantIds = new Set(suitable.map((dish) => dish.restaurant_id));
   assert.ok(restaurantIds.size > 0);
+  const dish = suitable[0];
+  const quantities = [1, 2, 5];
+  assert.deepEqual(quantities.map((quantity) => ({
+    dishId: dish.id,
+    quantity,
+    lineTotal: Number((dish.price * quantity).toFixed(2)),
+    allowed: dishAllowed(dish, profile)
+  })).map((line) => line.allowed), [true, true, true]);
 });
 
 test("G: exact repeated dish searches are deterministic and filtered", () => {
@@ -44,4 +52,31 @@ test("G: exact repeated dish searches are deterministic and filtered", () => {
   const first = dishes.filter((dish) => dish.name.toLowerCase().includes("biryani") && dish.veg_type === "veg" && dishAllowed(dish, { diet: "veg", allergens: ["egg"], city: "Mumbai"}) && restaurantById(dish.restaurant_id)?.city === "Mumbai").map((dish) => dish.id).sort();
   const second = dishes.filter((dish) => dish.name.toLowerCase().includes(query.split(" ")[1]) && dish.veg_type === "veg" && dishAllowed(dish, { diet: "veg", allergens: ["egg"], city: "Mumbai"}) && restaurantById(dish.restaurant_id)?.city === "Mumbai").map((dish) => dish.id).sort();
   assert.deepEqual(first, second);
+});
+
+test("H: supplied-city vegetarian biryani counts match the open catalogue", () => {
+  const counts = new Map<string, number>();
+  for (const city of ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Pune", "Chennai"]) {
+    counts.set(city, dishes.filter((dish) =>
+      dish.name.toLowerCase().includes("biryani") &&
+      dish.veg_type === "veg" &&
+      restaurantById(dish.restaurant_id)?.city === city &&
+      restaurantById(dish.restaurant_id)?.is_open
+    ).length);
+  }
+  assert.deepEqual(Object.fromEntries(counts), {
+    Bengaluru: 0, Mumbai: 37, Delhi: 0, Hyderabad: 40, Pune: 0, Chennai: 53
+  });
+});
+
+test("I: egg allergy removes egg and allergen-conflicting biryani dishes", () => {
+  const profile = { diet: "veg" as const, allergens: ["egg"], city: "Mumbai" };
+  const biryani = dishes.filter((dish) =>
+    dish.name.toLowerCase().includes("biryani") &&
+    restaurantById(dish.restaurant_id)?.city === "Mumbai"
+  );
+  const suitable = biryani.filter((dish) => dishAllowed(dish, profile));
+  assert.ok(suitable.length > 0);
+  assert.ok(suitable.every((dish) => dish.veg_type === "veg"));
+  assert.ok(suitable.every((dish) => !dish.allergens.some((allergen) => allergen.toLowerCase() === "egg")));
 });

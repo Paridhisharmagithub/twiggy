@@ -8,7 +8,7 @@
     "start": "node dist/src/index.js",
     "db:migrate": "tsx src/migrate.ts",
     "db:seed": "tsx src/seed.ts",
-    "test": "tsx --test test/store.test.ts test/catalogue.test.ts",
+    "test": "tsx --test test/store.test.ts test/catalogue.test.ts test/toolCache.test.ts test/selection.test.ts",
     "eval": "tsx src/eval.ts"
   },
   "dependencies": {
