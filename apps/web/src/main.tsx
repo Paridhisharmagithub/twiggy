@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
+import ReactMarkdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
 import "./styles.css";
+import "./chat.css";
 
 type Diet = "veg" | "jain" | "eggetarian" | "nonveg";
 type Profile = { diet: Diet; allergens: string[]; city: string; budget: number; address: string };
@@ -9,8 +12,9 @@ type Dish = { id: string; name: string; price: number; veg_type: string; spice_l
 type Restaurant = { id: string; name: string; cuisine: string; city: string; rating: number; is_open: boolean; etaMinutes?: number; minimumPrice?: number };
 type CartItem = { dishId: string; quantity: number; dish: Dish; lineTotal: number };
 type Cart = { items: CartItem[]; total: number; restaurant?: Restaurant; etaMinutes?: number };
-type CatalogueOption = { restaurantId: string; restaurantName: string; dishId: string; dishName: string; price: number; city: string; rating?: number; deliveryEtaMinutes?: number };
-type Message = { role: "user" | "assistant"; text: string; options?: CatalogueOption[] };
+type CatalogueOption = { restaurantId: string; restaurantName: string; dishId: string; dishName: string; price: number; city?: string; rating?: number; deliveryEtaMinutes?: number; vegType?: "veg" | "egg" | "nonveg"; allergens?: string[] };
+type RestaurantOption = { id: string; name: string; city?: string; cuisine?: string; rating?: number; etaMinutes?: number; minimumPrice?: number };
+type Message = { role: "user" | "assistant"; text: string; options?: CatalogueOption[]; restaurants?: RestaurantOption[]; isError?: boolean };
 type Trace = { name: string; status: "started" | "completed" | "failed"; summary?: string };
 type Preview = { confirmationId: string; total: number; currency: string; items: CartItem[]; restaurant?: Restaurant; etaMinutes?: number; requiresBudgetConfirmation: boolean; requiresHighValueConfirmation: boolean; expiresAt: number };
 type Order = { id: string; status: string; total: number; restaurantName: string; items: Array<{ name: string; quantity: number; unitPrice: number }>; estimatedDeliveryAt?: string };
@@ -28,6 +32,62 @@ const foodPhotos = [
 
 function money(amount: number) { return `₹${Math.round(amount).toLocaleString("en-IN")}`; }
 function Icon({ children, className = "" }: { children: React.ReactNode; className?: string }) { return <span className={`icon ${className}`} aria-hidden="true">{children}</span>; }
+
+const markdownComponents: Components = {
+  h1: ({ children }) => <h2 className="markdown-h1">{children}</h2>,
+  h2: ({ children }) => <h3 className="markdown-h2">{children}</h3>,
+  h3: ({ children }) => <h4 className="markdown-h3">{children}</h4>,
+  table: ({ children }) => <div className="markdown-table-scroll"><table>{children}</table></div>,
+  a: ({ href, children }) => {
+    const safe = href && /^(https?:|mailto:)/i.test(href);
+    return safe ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>;
+  }
+};
+
+function MarkdownMessage({ text }: { text: string }) {
+  return <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>{text}</ReactMarkdown></div>;
+}
+
+function RestaurantResultCard({ restaurant, onSelect }: { restaurant: RestaurantOption; onSelect: () => void }) {
+  return <article className="catalogue-card restaurant-result-card">
+    <div className="catalogue-card-top"><div><span className="catalogue-eyebrow">RESTAURANT</span><h3>{restaurant.name}</h3></div>{restaurant.rating != null && <span className="catalogue-rating">★ {restaurant.rating.toFixed(1)}</span>}</div>
+    <div className="catalogue-meta">{[restaurant.cuisine, restaurant.city, restaurant.etaMinutes != null ? `${restaurant.etaMinutes} min` : null].filter(Boolean).join(" · ")}</div>
+    {restaurant.minimumPrice != null && <div className="catalogue-price-note">Dishes from {money(restaurant.minimumPrice)}</div>}
+    <button className="catalogue-action" onClick={onSelect}>View menu <span aria-hidden="true">→</span></button>
+  </article>;
+}
+
+function DishResultCard({ dish, onSelect }: { dish: CatalogueOption; onSelect: () => void }) {
+  const allergens = dish.allergens;
+  return <article className="catalogue-card dish-result-card">
+    <div className="catalogue-card-top"><div><span className="catalogue-eyebrow">{dish.restaurantName}</span><h3>{dish.dishName}</h3></div><strong className="catalogue-price">{money(dish.price)}</strong></div>
+    <div className="catalogue-meta">{dish.rating != null && <span className="catalogue-rating">★ {dish.rating.toFixed(1)}</span>}{dish.deliveryEtaMinutes != null && <span>{dish.deliveryEtaMinutes} min</span>}{dish.vegType && <span className={`diet-tag diet-${dish.vegType}`}>{dish.vegType === "nonveg" ? "Non-veg" : dish.vegType === "egg" ? "Contains egg" : "Vegetarian"}</span>}</div>
+    <div className="allergen-note">{allergens === undefined ? "Allergen details unavailable" : allergens.length ? `Listed allergens: ${allergens.join(", ")}` : "No listed allergens"}</div>
+    <button className="catalogue-action" onClick={onSelect}>Select this dish <span aria-hidden="true">→</span></button>
+  </article>;
+}
+
+function CatalogueResults({ options, restaurants, onDishSelect, onRestaurantSelect }: { options?: CatalogueOption[]; restaurants?: RestaurantOption[]; onDishSelect: (dish: CatalogueOption) => void; onRestaurantSelect: (restaurant: RestaurantOption) => void }) {
+  if (!options?.length && !restaurants?.length) return null;
+  return <section className="catalogue-results" aria-label="Catalogue results">
+    {restaurants?.map((restaurant) => <RestaurantResultCard key={restaurant.id} restaurant={restaurant} onSelect={() => onRestaurantSelect(restaurant)} />)}
+    {options?.map((dish) => <DishResultCard key={dish.dishId} dish={dish} onSelect={() => onDishSelect(dish)} />)}
+  </section>;
+}
+
+function CartItemRow({ item, onQuantity }: { item: CartItem; onQuantity: (dishId: string, quantity: number) => void }) {
+  return <div className="cart-item" key={item.dishId}><div className="dish-mark">{item.dish.veg_type === "veg" ? "◉" : item.dish.veg_type === "egg" ? "◌" : "●"}</div><div className="cart-item-detail"><b>{item.dish.name}</b><small>{money(item.dish.price)} each</small><div className="quantity-control"><button onClick={() => onQuantity(item.dishId, item.quantity - 1)} aria-label={`Decrease ${item.dish.name} quantity`}>−</button><span>{item.quantity}</span><button onClick={() => onQuantity(item.dishId, item.quantity + 1)} aria-label={`Increase ${item.dish.name} quantity`}>＋</button></div></div><strong>{money(item.lineTotal)}</strong></div>;
+}
+
+function ThinkingIndicator({ traces }: { traces: Trace[] }) {
+  const activity = [...traces].reverse().find((trace) => trace.status === "started");
+  const label = activity?.name === "search_restaurants" ? "Searching restaurants…" : activity?.name === "search_dishes" ? "Searching dishes…" : activity?.name === "get_menu" ? "Loading the menu…" : "Genie is thinking…";
+  return <span className="thinking-indicator" role="status"><i/><i/><i/> <span>{label}</span></span>;
+}
+
+function OrderPreviewCard({ preview, budget, busy, onEdit, onConfirm }: { preview: Preview; budget: number; busy: boolean; onEdit: () => void; onConfirm: () => void }) {
+  return <section className="preview-card" aria-label="Order preview"><div className="preview-head"><div><span className="section-kicker">YOUR ORDER PREVIEW</span><h3>One last look.</h3></div><span className="preview-valid">Expires in 10 min</span></div><div className="preview-restaurant">{preview.restaurant?.name || "Selected restaurant"} <span>{preview.etaMinutes != null ? `· ${preview.etaMinutes} min` : ""}</span></div>{preview.items?.map((item) => <div className="preview-line" key={item.dishId}><span>{item.quantity} × {item.dish?.name || item.dishId}</span><b>{money(item.lineTotal || item.dish.price * item.quantity)}</b></div>)}<div className="preview-total"><span>Total</span><b>{money(preview.total)}</b></div>{(preview.requiresBudgetConfirmation || preview.requiresHighValueConfirmation) && <div className="approval-warning">{preview.requiresBudgetConfirmation && <p>This is above your default budget of {money(budget)}.</p>}{preview.requiresHighValueConfirmation && <p>This order is above ₹2,000 and needs an additional explicit approval.</p>}</div>}<div className="preview-actions"><button className="subtle-button" onClick={onEdit}>I’ll edit my cart</button><button className="primary-button" onClick={onConfirm} disabled={busy}>Confirm and place <Icon>↗</Icon></button></div></section>;
+}
 
 async function apiRequest<T>(path: string, token?: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
@@ -177,10 +237,11 @@ function App() {
         } else if (eventName === "order_placed") {
           setPreview(null); setNotice(`Order ${payload.id} has been placed.`); refreshOrders(); refreshCart();
         } else if (eventName === "done") {
-          setMessages((current) => { const next = [...current]; const last = next[next.length - 1]; if (last?.role === "assistant") next[next.length - 1] = { ...last, text: last.text || payload.reply || "", options: payload.options ?? last.options ?? [] }; return next; });
+          setMessages((current) => { const next = [...current]; const last = next[next.length - 1]; if (last?.role === "assistant") next[next.length - 1] = { ...last, text: last.text || payload.reply || "", options: payload.options ?? last.options ?? [], restaurants: payload.restaurants ?? last.restaurants }; return next; });
           refreshCart(); refreshOrders();
         } else if (eventName === "error") {
-          setMessages((current) => { const next = [...current]; const last = next[next.length - 1]; if (last?.role === "assistant") next[next.length - 1] = { ...last, text: payload.error || "Genie couldn't complete that request." }; return next; });
+          const friendlyError = payload.status === 429 ? "Genie is temporarily rate-limited. Your cart and selections are safe; try again shortly." : "Genie couldn't finish that request. Please try again.";
+          setMessages((current) => { const next = [...current]; const last = next[next.length - 1]; if (last?.role === "assistant") next[next.length - 1] = { ...last, text: friendlyError, isError: true }; return next; });
           if (payload.status === 429) setRateLimitRetrySeconds(Number(payload.retryAfterSeconds || 30));
         }
       };
@@ -194,7 +255,7 @@ function App() {
       }
       if (buffer.trim()) processBlock(buffer);
     } catch (error) {
-      setMessages((current) => { const next = [...current]; const last = next[next.length - 1]; if (last?.role === "assistant" && !last.text) next[next.length - 1] = { ...last, text: (error as Error).message }; else next.push({ role: "assistant", text: (error as Error).message }); return next; });
+      setMessages((current) => { const next = [...current]; const last = next[next.length - 1]; const safeMessage = (error as Error).message.slice(0, 240); if (last?.role === "assistant" && !last.text) next[next.length - 1] = { ...last, text: safeMessage, isError: true }; else next.push({ role: "assistant", text: safeMessage, isError: true }); return next; });
     } finally { setBusy(false); }
   };
 
@@ -269,14 +330,14 @@ function App() {
     <header className="workspace-header"><button className="wordmark" onClick={() => setPage("home")}><span className="brand-leaf">✳</span> twiggy<span>genie</span></button><div className="workspace-location"><Icon>⌖</Icon><div><small>DELIVERING TO</small><b>{profile.address || profile.city}</b></div><button onClick={() => setProfileOpen(true)}>Change</button></div><div className="workspace-actions"><button className="icon-button" onClick={() => setProfileOpen(true)} title="Preferences">☷</button><button className="user-chip" onClick={() => setProfileOpen(true)}><span>{(user?.name || "G").slice(0, 1).toUpperCase()}</span>{user?.name || "Guest"}</button><button className="signout-button" onClick={signOut}>Sign out</button></div></header>
     <div className="workspace-body"><aside className="workspace-sidebar"><button className="sidebar-active"><Icon>✦</Icon> Genie chat</button><button onClick={() => setExpandedOrders(!expandedOrders)}><Icon>◷</Icon> Your orders <span>{orders.length}</span></button><div className="sidebar-bottom"><div className="profile-mini"><div className="profile-mini-icon">✳</div><div><b>Your food profile</b><small>{profile.diet} · {profile.city}</small></div><button onClick={() => setProfileOpen(true)}>↗</button></div><div className="safe-note"><span>✓</span><div><b>Your rules, respected</b><small>Diet and allergen checks run before checkout.</small></div></div></div></aside>
       <main className="chat-workspace"><div className="chat-heading"><div><div className="online-label"><span/> GENIE IS READY</div><h1>What's on your mind{user?.name ? `, ${user.name.split(" ")[0]}` : ""}?</h1><p>Tell me what you're craving. I'll take it from there.</p></div><button className="new-chat-button" onClick={async () => { try { await apiRequest("/genie/reset", token, { method: "POST" }); } catch { /* UI can still start a new local thread */ } setMessages([{ role: "assistant", text: "Fresh start. What sounds good today?" }]); setTraces([]); setPreview(null); }}>＋ New chat</button></div>
-        <div className="conversation-panel"><div className="message-list">{messages.map((message, index) => <div className={`message-row ${message.role}`} key={index}><div className="message-avatar">{message.role === "assistant" ? "✳" : (user?.name || "Y").slice(0, 1).toUpperCase()}</div><div className="message-content"><div className="message-author">{message.role === "assistant" ? "Genie" : "You"}</div><div className="message-bubble">{message.text || <span className="typing"><i/><i/><i/></span>}</div>{message.options?.length ? <div className="catalogue-options">{message.options.map((option) => <button key={option.dishId} onClick={() => setInput(`${option.restaurantName} ${option.dishName}`)}><b>{option.dishName}</b><small>{option.restaurantName} · ₹{option.price}{option.deliveryEtaMinutes ? ` · ${option.deliveryEtaMinutes} min` : ""}</small></button>)}</div> : null}</div></div>)}
-          {preview && <div className="preview-card"><div className="preview-head"><div><span className="section-kicker">YOUR ORDER PREVIEW</span><h3>One last look.</h3></div><span className="preview-valid">Expires in 10 min</span></div><div className="preview-restaurant">{preview.restaurant?.name || "Selected restaurant"} <span>{preview.etaMinutes ? `· ${preview.etaMinutes} min` : ""}</span></div>{preview.items?.map((item) => <div className="preview-line" key={item.dishId}><span>{item.quantity} × {item.dish?.name || item.dishId}</span><b>{money(item.lineTotal || item.dish.price * item.quantity)}</b></div>)}<div className="preview-total"><span>Total</span><b>{money(preview.total)}</b></div>{(preview.requiresBudgetConfirmation || preview.requiresHighValueConfirmation) && <div className="approval-warning">{preview.requiresBudgetConfirmation && <p>This is above your default budget of {money(profile.budget)}.</p>}{preview.requiresHighValueConfirmation && <p>This order is above ₹2,000 and needs an additional explicit approval.</p>}</div>}<div className="preview-actions"><button className="subtle-button" onClick={() => setPreview(null)}>I'll edit my cart</button><button className="primary-button" onClick={confirmPreview} disabled={busy}>Confirm and place <Icon>↗</Icon></button></div></div>}
+        <div className="conversation-panel"><div className="message-list">{messages.map((message, index) => <div className={`message-row ${message.role}`} key={index}><div className="message-avatar">{message.role === "assistant" ? "✳" : (user?.name || "Y").slice(0, 1).toUpperCase()}</div><div className="message-content"><div className="message-author">{message.role === "assistant" ? "Genie" : "You"}</div><div className={`message-bubble${message.isError ? " message-error" : ""}`}>{message.text ? <MarkdownMessage text={message.text}/> : <ThinkingIndicator traces={traces}/>}</div><CatalogueResults options={message.options} restaurants={message.restaurants} onDishSelect={(dish) => void sendMessage(`Add ${dish.dishId}`)} onRestaurantSelect={(restaurant) => void sendMessage(restaurant.name)}/></div></div>)}
+          {preview && <OrderPreviewCard preview={preview} budget={profile.budget} busy={busy} onEdit={() => setPreview(null)} onConfirm={confirmPreview}/>}
         </div></div>
         {traces.length > 0 && <div className="tool-trace"><div className="trace-heading"><span>✳</span> GENIE ACTIVITY <small>Live tool calls</small></div><div className="trace-list">{traces.map((trace, index) => <div className="trace-item" key={`${trace.name}-${index}`}><span className={`trace-status ${trace.status}`}>{trace.status === "completed" ? "✓" : trace.status === "failed" ? "×" : "·"}</span><code>{trace.name}</code><small>{trace.status === "started" ? "Working" : trace.status}</small></div>)}</div></div>}
         <div className="composer-wrap">{rateLimitRetrySeconds != null && rateLimitRetrySeconds > 0 ? <div className="composer-caption">Provider rate limit: retry available in {rateLimitRetrySeconds}s.</div> : null}<div className="suggestion-row"><button onClick={() => setInput("Something spicy and vegetarian under ₹300")}>🌶 Something spicy</button><button onClick={() => setInput("Find me a Jain-friendly meal")}>🌿 Jain-friendly</button><button onClick={() => setInput("What can I get delivered in 30 minutes?")}>◷ Under 30 min</button></div><form className="composer" onSubmit={(event) => { event.preventDefault(); void sendMessage(input); }}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Tell Genie what you're craving…" disabled={busy}/><span className="composer-hint">↵</span><button disabled={busy || !input.trim()}>{busy ? <span className="spinner"/> : <Icon>↑</Icon>}</button></form><div className="composer-caption">Genie checks your preferences before adding anything. You'll always approve the order.</div></div>
       </main>
       <aside className="cart-sidebar"><div className="cart-title"><div><span className="section-kicker">THE GOOD STUFF</span><h2>Your cart <span>{cart.items.length}</span></h2></div><div className="bag-icon">⌑</div></div>{cart.restaurant && <div className="cart-restaurant"><span className="restaurant-avatar">{cart.restaurant.name.slice(0, 1)}</span><div><b>{cart.restaurant.name}</b><small>{cart.restaurant.cuisine}</small></div><span className="open-pill">Open</span></div>}
-        <div className="cart-items">{cart.items.length ? cart.items.map((item) => <div className="cart-item" key={item.dishId}><div className="dish-mark">{item.dish.veg_type === "veg" ? "◉" : item.dish.veg_type === "egg" ? "◌" : "●"}</div><div className="cart-item-detail"><b>{item.dish.name}</b><small>{money(item.dish.price)} each</small><div className="quantity-control"><button onClick={() => updateQuantity(item.dishId, item.quantity - 1)} aria-label="Decrease quantity">−</button><span>{item.quantity}</span><button onClick={() => updateQuantity(item.dishId, item.quantity + 1)} aria-label="Increase quantity">＋</button></div></div><strong>{money(item.lineTotal)}</strong></div>) : <div className="empty-cart"><div className="empty-plate">✳</div><b>Your cart is taking a nap.</b><p>Tell Genie what you're in the mood for and we'll find something good.</p><button onClick={() => setInput("Find something delicious for me")}>Find something <Icon>↗</Icon></button></div>}</div>
+        <div className="cart-items">{cart.items.length ? cart.items.map((item) => <CartItemRow key={item.dishId} item={item} onQuantity={updateQuantity}/>) : <div className="empty-cart"><div className="empty-plate">✳</div><b>Your cart is taking a nap.</b><p>Tell Genie what you're in the mood for and we'll find something good.</p><button onClick={() => setInput("Find something delicious for me")}>Find something <Icon>↗</Icon></button></div>}</div>
         <div className="cart-footer"><div className="cart-meta"><span>Subtotal</span><b>{money(cart.total)}</b></div><div className="cart-meta"><span>Delivery estimate</span><b>{cart.etaMinutes ? `${cart.etaMinutes} min` : "—"}</b></div><div className="cart-total"><span>Total</span><b>{money(cart.total)}</b></div><button className="checkout-button" disabled={!cart.items.length || busy} onClick={reviewCart}>Review order <Icon>↗</Icon></button><small className="checkout-note">Nothing is ordered until you confirm.</small></div>
         {activeOrders.length > 0 && <div className="active-order-card"><div className="active-order-top"><span className="section-kicker">ON ITS WAY</span><span className="live-dot"/></div>{activeOrders.slice(0, 1).map((order) => <div key={order.id}><b>{order.restaurantName || "Your order"}</b><small>{order.id}</small><div className="order-status-pill">{order.status.replaceAll("_", " ")}</div></div>)}</div>}
         <button className="order-history-link" onClick={() => setExpandedOrders(!expandedOrders)}>View order history <Icon>↗</Icon></button>
