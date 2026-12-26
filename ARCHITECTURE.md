@@ -87,6 +87,12 @@ sequenceDiagram
 
 A confirmation is bound to a single user and sorted cart snapshot including current integer-paise prices. It expires after ten minutes and can be consumed once. Only the latest preview remains valid. Add/remove/quantity/profile updates invalidate outstanding confirmations. Genie cannot call place_order in the same turn that created the preview. If budget or high-value approval is needed, the backend persists the prompt timestamp and requires a later tool call, preventing an immediate retry in the same turn. Order placement runs transactionally and checks current prices, cart contents, profile constraints and restaurant availability.
 
+Candidate selections are stored as catalogue records in the user's PostgreSQL conversation state, in the exact order shown. Numbered, ID, price and name selections resolve against that stored list. A uniquely named dish request may set a selected candidate; later quantity and add commands use its stable dish ID. Ambiguous add requests persist their requested name, price and quantity and block order preview until the user selects a matching result. Restaurant-name searches with multiple similar matches ask the user to choose before fetching a menu. Short actions such as cart view, quantity changes, exact dish additions, preview and confirmation use MCP directly without a Groq request.
+
+The `profiles.budget` value is the authoritative persistent default budget. Budget change requests update that profile value through the backend; catalogue search and order preview read the same stored value, while cart totals come from current database prices and quantities.
+
+`add_to_cart` requires an operation ID. Genie derives a stable key from the authenticated user, client request ID and exact dish/quantity. The database records a request hash under a unique user/key constraint; replay returns the current cart without adding quantity again, and reusing a key for different arguments is rejected. External MCP clients should provide a unique operation ID per intended addition and reuse that ID for retries.
+
 ## Data model
 
 ```mermaid
@@ -114,7 +120,8 @@ Key tables:
 - `carts`, `cart_items`: one persistent cart per user.
 - `order_confirmations`: user-bound confirmation, cart hash/snapshot, expiry, used timestamp, approval flags and separate-approval prompt timestamps.
 - `orders`, `order_items`: durable order lifecycle and immutable price-at-order item rows.
-- `user_conversations`: bounded agent history and pending confirmation reference.
+- `user_conversations`: bounded agent history, structured candidate/pending-action state and pending confirmation reference.
+- `cart_operations`: durable `(user_id, operation_id)` uniqueness and request hash for additive cart mutations.
 
 ## Dataset
 

@@ -165,7 +165,7 @@ Required tools:
 7. `track_order`
 8. `cancel_order`
 
-The server also exposes `update_cart_item` and `remove_from_cart` to support natural-language edits. The web Genie discovers tool schemas from the running MCP server and calls tools through the official MCP TypeScript SDK client. It does not maintain a separate REST tool bridge.
+The server also exposes `update_cart_item` and `remove_from_cart` to support natural-language edits. `add_to_cart` requires an `operationId`; clients must reuse the same value when retrying the same addition. PostgreSQL records the user/key pair and rejects reuse with different dish or quantity arguments. The web Genie derives this key from the authenticated user, request ID and item arguments. The web Genie discovers tool schemas from the running MCP server and calls tools through the official MCP TypeScript SDK client. It does not maintain a separate REST tool bridge.
 
 ### Connect an MCP client
 

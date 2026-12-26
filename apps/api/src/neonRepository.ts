@@ -14,6 +14,11 @@ export type DbUser = {
 export type CartLine = { dishId: string; quantity: number };
 export type ChatMessage = { role: "user" | "assistant" | "tool"; content: string | null; tool_call_id?: string; tool_calls?: any[]; name?: string };
 
+export class IdempotencyConflictError extends Error {
+  readonly status = 409;
+  constructor() { super("Idempotency key was already used for a different cart operation."); }
+}
+
 export const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
 const newToken = () => `tw_${randomBytes(32).toString("hex")}`;
 const safeProfile = (row: any): Profile => ({
@@ -136,10 +141,21 @@ async function invalidateConfirmations(client: PoolClient, userId: string) {
   await client.query("UPDATE order_confirmations SET used_at=now() WHERE user_id=$1 AND used_at IS NULL", [userId]);
 }
 
-export async function addCartItem(pool: Pool, userId: string, dishId: string, quantity: number) {
+export async function addCartItem(pool: Pool, userId: string, dishId: string, quantity: number, operationId: string) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const requestHash = createHash("sha256").update(JSON.stringify({ dishId, quantity })).digest("hex");
+    const operation = await client.query(
+      `INSERT INTO cart_operations(user_id,operation_id,request_hash) VALUES($1,$2,$3)
+       ON CONFLICT(user_id,operation_id) DO NOTHING RETURNING operation_id`, [userId, operationId, requestHash]
+    );
+    if (!operation.rowCount) {
+      const prior = await client.query("SELECT request_hash FROM cart_operations WHERE user_id=$1 AND operation_id=$2 FOR UPDATE", [userId, operationId]);
+      if (!prior.rowCount || prior.rows[0].request_hash !== requestHash) throw new IdempotencyConflictError();
+      await client.query("COMMIT");
+      return getCartItems(pool, userId);
+    }
     await client.query("INSERT INTO carts(user_id) VALUES($1) ON CONFLICT(user_id) DO NOTHING", [userId]);
     await client.query(
       `INSERT INTO cart_items(user_id,dish_id,quantity) VALUES($1,$2,$3)
@@ -284,8 +300,8 @@ export async function advanceOrderLifecycle(pool: Pool) {
 
 export async function resetConversation(pool: Pool, userId: string) {
   await pool.query(
-    `INSERT INTO user_conversations(user_id,history,pending_confirmation_id) VALUES($1,'[]'::jsonb,NULL)
-     ON CONFLICT(user_id) DO UPDATE SET history='[]'::jsonb,pending_confirmation_id=NULL,updated_at=now()`, [userId]
+    `INSERT INTO user_conversations(user_id,history,pending_confirmation_id,state) VALUES($1,'[]'::jsonb,NULL,'{}'::jsonb)
+     ON CONFLICT(user_id) DO UPDATE SET history='[]'::jsonb,pending_confirmation_id=NULL,state='{}'::jsonb,updated_at=now()`, [userId]
   );
   await pool.query("UPDATE order_confirmations SET used_at=now() WHERE user_id=$1 AND used_at IS NULL", [userId]);
 }

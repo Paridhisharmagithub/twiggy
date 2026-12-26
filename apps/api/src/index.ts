@@ -13,7 +13,7 @@ import {
   addCartItem, cancelOrderForUser, clearCart, createAccount, createConfirmation, createEvalUser,
   findUserByToken, getCartItems, getOrderForUser, listOrdersForUser, loadConversation, loginAccount,
   removeCartItem, revokeSession, saveConversation, setCartQuantity, advanceOrderLifecycle,
-  resetConversation, updateUserProfile, type DbUser, type ChatMessage as PersistedChatMessage
+  resetConversation, updateUserProfile, IdempotencyConflictError, type DbUser, type ChatMessage as PersistedChatMessage
 } from "./neonRepository.js";
 import { restaurants, dishes, dishAllowed, haversineKm, travelMinutes, type Profile, type Dish, type Restaurant } from "./store.js";
 import { RequestToolCache } from "./toolCache.js";
@@ -346,15 +346,17 @@ app.get("/api/cart", authenticate, async (req: AuthRequest, res, next) => {
 app.post("/api/cart/items", authenticate, async (req: AuthRequest, res, next) => {
   try {
     const user = currentUser(req);
-    const parsed = z.object({ dishId: z.string(), quantity: z.number().int().min(1).max(50).default(1) }).safeParse(req.body);
-    if (!parsed.success) { res.status(400).json({ error: "dishId and a quantity from 1 to 50 are required" }); return; }
+    const parsed = z.object({ dishId: z.string(), quantity: z.number().int().min(1).max(50).default(1), operationId: z.string().min(8).optional() }).safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: "dishId, quantity from 1 to 50, and a valid operationId are required" }); return; }
+    const operationId = req.get("Idempotency-Key") || parsed.data.operationId;
+    if (!operationId) throw new ServiceError("An Idempotency-Key header or operationId is required for cart additions.");
     const dish = dishById(parsed.data.dishId);
     if (!dish) throw new ServiceError("Dish not found.", 404);
     validateDishForUser(dish, user);
     const existing = await getCartItems(pool, user.id);
     const restaurantIds = new Set(existing.map((line) => dishById(line.dishId)?.restaurant_id).filter(Boolean));
     if (restaurantIds.size && !restaurantIds.has(dish.restaurant_id)) throw new ServiceError("A cart can contain items from only one restaurant.");
-    await addCartItem(pool, user.id, dish.id, parsed.data.quantity);
+    await addCartItem(pool, user.id, dish.id, parsed.data.quantity, operationId);
     res.json(await readCartForUser(user));
   } catch (error) { next(error); }
 });
@@ -587,9 +589,9 @@ function createMcpServer(user: DbUser) {
 
   server.registerTool("add_to_cart", {
     description: "Add a dish to the authenticated user's cart. Backend enforces dietary, allergen, open-restaurant and single-restaurant cart rules.",
-    inputSchema: { dishId: z.string(), quantity: z.number().int().min(1).max(50).default(1) },
+    inputSchema: { dishId: z.string(), quantity: z.number().int().min(1).max(50).default(1), operationId: z.string().min(8) },
     outputSchema: { ok: z.boolean(), cart: cartOutputSchema, error: z.string().optional() }
-  }, async ({ dishId, quantity }) => {
+  }, async ({ dishId, quantity, operationId }) => {
     try {
       const dish = dishById(dishId);
       if (!dish) throw new ServiceError("Dish not found", 404);
@@ -597,7 +599,7 @@ function createMcpServer(user: DbUser) {
       const lines = await getCartItems(pool, user.id);
       const existingRestaurantIds = new Set(lines.map((line) => dishById(line.dishId)?.restaurant_id).filter(Boolean));
       if (existingRestaurantIds.size && !existingRestaurantIds.has(dish.restaurant_id)) throw new ServiceError("A cart can contain dishes from only one restaurant.");
-      await addCartItem(pool, user.id, dishId, quantity);
+      await addCartItem(pool, user.id, dishId, quantity, operationId);
       return mcpText({ ok: true, cart: await readCartForUser(user) });
     } catch (error: any) { return mcpText({ ok: false, error: error.message ?? "Could not add dish", cart: await readCartForUser(user) }); }
   });
@@ -778,7 +780,7 @@ async function providerCompletion(messages: ProviderMessage[], tools: any[], str
   return { role: "assistant", content, ...(orderedCalls.length ? { tool_calls: orderedCalls } : {}), _usage: streamUsage } as ProviderMessage & { tool_calls?: any[]; _usage?: any };
 }
 
-async function runAgent(user: DbUser, message: string, emit?: (event: string, data: unknown) => void, streamProvider = false) {
+async function runAgent(user: DbUser, message: string, requestId: string, emit?: (event: string, data: unknown) => void, streamProvider = false) {
   const conversation = await loadConversation(pool, user.id);
   const conversationState = (conversation.state ?? {}) as Record<string, unknown>;
   const system = `Twiggy Genie. MCP catalogue facts are authoritative: never invent restaurant/dish names, prices, ratings, availability or ETA. Supported cities: ${supportedCities.join(", ")}. Profile: ${JSON.stringify(user.profile)}. Use at most one discovery call, then present concise structured options; ask before cart mutation. Never claim a dish exists unless returned by MCP. report 429 as provider rate limit, not catalogue absence.`;
@@ -809,11 +811,15 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
   try {
     await mcpClient.connect(transport);
     const callMcp = async (name: string, args: any = {}) => {
-      const result = await mcpClient.callTool({ name, arguments: args });
+      const toolArgs = name === "add_to_cart"
+        ? { ...args, operationId: createHash("sha256").update(`${user.id}:${requestId}:${args.dishId}:${args.quantity}`).digest("hex") }
+        : args;
+      const result = await mcpClient.callTool({ name, arguments: toolArgs });
       return (result as any).structuredContent ?? result;
     };
-    const state = conversationState as { candidates?: any[]; activeRestaurant?: string };
+    const state = conversationState as { candidates?: any[]; activeRestaurant?: string; selectedCandidate?: any; extraApprovalRequested?: boolean; pendingDishAdd?: { dishQuery: string; quantity: number; price?: number }; restaurantCandidates?: any[] };
     const candidates = Array.isArray(state.candidates) ? state.candidates : [];
+    let nextConversationState: Record<string, unknown> = { ...state };
     const persistTurn = async (reply: string, nextState: Record<string, unknown>, trace: any[] = []) => {
       const persisted = [
         ...history,
@@ -821,13 +827,48 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
         { role: "assistant" as const, content: reply }
       ].slice(-6) as PersistedChatMessage[];
       await saveConversation(pool, user.id, persisted, pendingConfirmationId, nextState);
+      nextConversationState = nextState;
       return { reply, options: (nextState.candidates as any[] | undefined) ?? [], toolCalls: trace, providerRounds: 0, usage: null, pendingConfirmationId };
     };
+
+    const affirmative = /^(?:yes|yeah|yep|sure|okay|ok|confirm|go ahead)\b/i.test(message.trim());
+    const explicitAdd = /\b(?:add|put|include)\b/i.test(message);
+    const budgetChange = message.match(/\b(?:increase|raise|change|set|update)\s+(?:my\s+)?budget\b.*?(\d[\d,]*)/i);
+    if (budgetChange) {
+      const budget = Number(budgetChange[1].replace(/,/g, ""));
+      if (!Number.isInteger(budget) || budget < 1 || budget > 100_000) return persistTurn("Please give a budget between ₹1 and ₹100,000.", state);
+      const updated = await updateUserProfile(pool, user.id, { ...user.profile, budget });
+      if (!updated) return persistTurn("I couldn't update your budget because this profile is unavailable.", state);
+      user.profile = updated;
+      return persistTurn(`Your default budget is now ₹${budget}. Future searches and previews will use this value.`, state);
+    }
+    if (affirmative && pendingConfirmationId) {
+      const args = { confirmationId: pendingConfirmationId, ...(state.extraApprovalRequested ? { budgetOverrideConfirmed: true, highValueConfirmed: true } : {}) };
+      const output = await callMcp("place_order", args);
+      const failed = Boolean(output?.error);
+      const placed = output?.order;
+      const trace = [{ name: "place_order", args, status: failed ? "failed" as const : "completed" as const, summary: failed ? output.error : placed?.id }];
+      if (placed) {
+        pendingConfirmationId = null;
+        return persistTurn(`Order ${placed.id} has been placed.`, { ...state, selectedCandidate: null, extraApprovalRequested: false }, trace);
+      }
+      const needsSecondApproval = /additional approval|required|above your default budget|exceeds ₹2,000/i.test(String(output?.error));
+      return persistTurn(needsSecondApproval ? `The preview is still valid. ${output.error} Please confirm this additional approval separately.` : `I couldn't place the order: ${output?.error || "the confirmation is invalid"}`, { ...state, extraApprovalRequested: needsSecondApproval }, trace);
+    }
+    if (affirmative && state.pendingDishAdd) return persistTurn(`I haven't added ${state.pendingDishAdd.dishQuery} yet. Choose one of the displayed catalogue options first.`, state);
 
     if (/^(show|view)\s+(my\s+)?cart\b/i.test(message)) {
       const output = await callMcp("view_cart");
       const trace = [{ name: "view_cart", args: {}, status: "completed" as const }];
       return persistTurn("Here is your current cart.", state, trace);
+    }
+    if (/\b(?:prepare|create|show|make|review)\b.*\bpreview\b/i.test(message) || /^preview\s+(?:my\s+)?order\b/i.test(message)) {
+      if (state.pendingDishAdd) return persistTurn(`I haven't added ${state.pendingDishAdd.dishQuery} yet because the catalogue has more than one match. Choose an option first; no preview was created.`, state);
+      const output = await callMcp("preview_order");
+      if (output?.error || !output?.confirmationId) return persistTurn(`I couldn't prepare an order preview: ${output?.error || "the cart is empty"}`, state, [{ name: "preview_order", args: {}, status: "failed" }]);
+      pendingConfirmationId = output.confirmationId;
+      emit?.("order_preview", output);
+      return persistTurn(output.message || "Review this order and confirm when you are ready.", state, [{ name: "preview_order", args: {}, status: "completed" }]);
     }
     const parsedQuantityChange = parseCartQuantityChange(message);
     if (parsedQuantityChange !== undefined) {
@@ -846,34 +887,106 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
       await callMcp("remove_from_cart", { dishId: match.dishId });
       return persistTurn(`Removed ${match.dish.name} from your cart.`, state, [{ name: "view_cart", args: {}, status: "completed" }, { name: "remove_from_cart", args: { dishId: match.dishId }, status: "completed" }]);
     }
+    const selectedCandidate = state.selectedCandidate;
+    if (selectedCandidate && ((affirmative && !pendingConfirmationId) || explicitAdd)) {
+      const quantityMatch = message.match(/\b(two|three|four|five|\d+)\b/i);
+      const quantityWords: Record<string, number> = { two: 2, three: 3, four: 4, five: 5 };
+      const quantity = quantityMatch ? (quantityWords[quantityMatch[1].toLowerCase()] ?? Number(quantityMatch[1])) : 1;
+      const args = { dishId: selectedCandidate.dishId, quantity };
+      const output = await callMcp("add_to_cart", args);
+      if (!output?.ok) return persistTurn(`I couldn't add ${selectedCandidate.dishName}: ${output?.error || "the cart rejected it"}`, state, [{ name: "add_to_cart", args, status: "failed" }]);
+      return persistTurn(`Added ${quantity} × ${selectedCandidate.dishName} from ${selectedCandidate.restaurantName} to your cart.`, { ...state, candidates: [], selectedCandidate: null, activeRestaurant: selectedCandidate.restaurantName }, [{ name: "add_to_cart", args, status: "completed" }]);
+    }
+    const explicitDishAdd = message.match(/^\s*add\s+(?:(one|two|three|four|five|\d+)\s+)?(.+?)\s*$/i);
+    if (explicitDishAdd && !/^(?:one|two|three|four|five|\d+)\.?$/i.test(explicitDishAdd[2])) {
+      const quantityWords: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };
+      const quantity = quantityWords[(explicitDishAdd[1] ?? "one").toLowerCase()] ?? Number(explicitDishAdd[1] ?? 1);
+      const dishQuery = explicitDishAdd[2].replace(/\s+(?:at|for)\s+.*$/i, "").trim();
+      const priceMatch = message.match(/\b([\d,]{2,})\b\s*[.!]?\s*$/i);
+      const price = priceMatch ? Number(priceMatch[1].replace(/,/g, "")) : undefined;
+      const found = await callMcp("search_dishes", { dishQuery, ...(price ? { maxPrice: price } : {}), limit: 10 });
+      let matches = (found.results ?? []).filter((dish: any) => dish.name?.toLowerCase() === dishQuery.toLowerCase() && (price === undefined || dish.price === price));
+      const cart = await callMcp("view_cart");
+      const cartRestaurantId = cart.cart?.restaurant?.id;
+      if (cartRestaurantId && matches.some((dish: any) => dish.restaurant?.id === cartRestaurantId)) matches = matches.filter((dish: any) => dish.restaurant?.id === cartRestaurantId);
+      const preferredRestaurantId = state.activeRestaurant ? restaurants.find((restaurant) => restaurant.name.toLowerCase() === state.activeRestaurant?.toLowerCase())?.id : undefined;
+      if (preferredRestaurantId && matches.some((dish: any) => dish.restaurant?.id === preferredRestaurantId)) matches = matches.filter((dish: any) => dish.restaurant?.id === preferredRestaurantId);
+      if (matches.length === 1) {
+        const dish = matches[0];
+        const args = { dishId: dish.id, quantity };
+        const added = await callMcp("add_to_cart", args);
+        if (!added?.ok) return persistTurn(`I couldn't add ${dish.name}: ${added?.error || "the cart rejected it"}`, state, [{ name: "search_dishes", args: { dishQuery, maxPrice: price }, status: "completed" }, { name: "add_to_cart", args, status: "failed" }]);
+        return persistTurn(`Added ${quantity} × ${dish.name} from ${dish.restaurant.name} at ₹${dish.price} to your cart.`, { ...state, activeRestaurant: dish.restaurant.name, selectedCandidate: null, pendingDishAdd: null }, [{ name: "search_dishes", args: { dishQuery, maxPrice: price }, status: "completed" }, { name: "add_to_cart", args, status: "completed" }]);
+      }
+      if (matches.length > 1) {
+        const options = matches.slice(0, 8).map((dish: any) => ({ restaurantId: dish.restaurant.id, restaurantName: dish.restaurant.name, dishId: dish.id, dishName: dish.name, price: dish.price, rating: dish.rating, deliveryEtaMinutes: dish.etaMinutes }));
+        return persistTurn(`I found ${options.length} matching dishes. Choose the restaurant or an option number.`, { ...state, candidates: options, selectedCandidate: null, pendingDishAdd: { dishQuery, quantity, ...(price ? { price } : {}) } }, [{ name: "search_dishes", args: { dishQuery, maxPrice: price }, status: "completed" }]);
+      }
+      return persistTurn(`I couldn't find an exact ${dishQuery} match${price ? ` at ₹${price}` : ""} in the available catalogue.`, { ...state, pendingDishAdd: null }, [{ name: "search_dishes", args: { dishQuery, maxPrice: price }, status: "completed" }]);
+    }
     if (candidates.length) {
       const resolved = resolveCandidateSelection(message, candidates);
       if (resolved.candidate) {
         const candidate = resolved.candidate;
-        const quantity = resolved.quantity;
-        await callMcp("add_to_cart", { dishId: candidate.dishId, quantity });
-        const cart = await callMcp("view_cart");
-        return persistTurn(`Added ${quantity} × ${candidate.dishName} from ${candidate.restaurantName} to your cart.`, { ...state, candidates: [], activeRestaurant: candidate.restaurantName }, [{ name: "add_to_cart", args: { dishId: candidate.dishId, quantity }, status: "completed" }, { name: "view_cart", args: {}, status: "completed" }]);
+        if (state.pendingDishAdd) {
+          const args = { dishId: candidate.dishId, quantity: state.pendingDishAdd.quantity };
+          const output = await callMcp("add_to_cart", args);
+          if (!output?.ok) return persistTurn(`I couldn't add ${candidate.dishName}: ${output?.error || "the cart rejected it"}`, state, [{ name: "add_to_cart", args, status: "failed" }]);
+          return persistTurn(`Added ${args.quantity} × ${candidate.dishName} from ${candidate.restaurantName} at ₹${candidate.price}.`, { ...state, candidates: [], selectedCandidate: null, pendingDishAdd: null, activeRestaurant: candidate.restaurantName }, [{ name: "add_to_cart", args, status: "completed" }]);
+        }
+        if (explicitAdd) {
+          const args = { dishId: candidate.dishId, quantity: resolved.quantity };
+          const output = await callMcp("add_to_cart", args);
+          if (!output?.ok) return persistTurn(`I couldn't add ${candidate.dishName}: ${output?.error || "the cart rejected it"}`, state, [{ name: "add_to_cart", args, status: "failed" }]);
+          return persistTurn(`Added ${resolved.quantity} × ${candidate.dishName} from ${candidate.restaurantName} to your cart.`, { ...state, selectedCandidate: null, activeRestaurant: candidate.restaurantName }, [{ name: "add_to_cart", args, status: "completed" }]);
+        }
+        return persistTurn(`I selected ${candidate.dishName} from ${candidate.restaurantName} at ₹${candidate.price}. Say “add it” or specify a quantity.`, { ...state, selectedCandidate: candidate }, []);
       }
+    }
+    if (Array.isArray(state.restaurantCandidates) && state.restaurantCandidates.length) {
+      const ordinalMatch = message.toLowerCase().match(/\b(first|second|third|fourth|\d+(?:st|nd|rd|th))\s*(?:one|option|restaurant)?\b/);
+      const ordinalWords: Record<string, number> = { first: 1, second: 2, third: 3, fourth: 4 };
+      const ordinalToken = ordinalMatch?.[1];
+      const ordinal = ordinalToken ? (ordinalWords[ordinalToken] ?? Number(ordinalToken.replace(/(?:st|nd|rd|th)$/i, ""))) : undefined;
+      const exactRestaurants = state.restaurantCandidates.filter((restaurant: any) => message.toLowerCase().includes(restaurant.name.toLowerCase()));
+      const selectedRestaurant = exactRestaurants.length === 1 ? exactRestaurants[0] : ordinal ? state.restaurantCandidates[ordinal - 1] : undefined;
+      if (selectedRestaurant) {
+        const menu = await callMcp("get_menu", { restaurantId: selectedRestaurant.id, offset: 0, limit: 20 });
+        const options = (menu.dishes ?? []).filter((dish: any) => dish.availability === "suitable").slice(0, 8).map((dish: any) => ({
+          restaurantId: selectedRestaurant.id, restaurantName: selectedRestaurant.name, dishId: dish.id, dishName: dish.name, price: dish.price,
+          city: selectedRestaurant.city, allergens: dish.allergens, rating: dish.rating, deliveryEtaMinutes: dish.etaMinutes
+        }));
+        return persistTurn(`Here are actual menu options from ${selectedRestaurant.name}. Choose a dish and quantity.`, { ...state, restaurantCandidates: [], activeRestaurant: selectedRestaurant.name, candidates: options }, [{ name: "get_menu", args: { restaurantId: selectedRestaurant.id, offset: 0, limit: 20 }, status: "completed" }]);
+      }
+      return persistTurn(`Please choose one of these restaurants: ${state.restaurantCandidates.map((restaurant: any, index: number) => `${index + 1}. ${restaurant.name}`).join("; ")}.`, state);
     }
     const restaurantRequest = message.match(/(?:options\s+from|menu\s+(?:for|from)|from)\s+(.+?)[?.!]?\s*$/i);
     if (restaurantRequest) {
       const restaurantQuery = restaurantRequest[1].replace(/\boptions\b|\bmenu\b|\bfor\b/gi, "").trim();
       const search = await callMcp("search_restaurants", { city: user.profile.city, restaurantQuery, limit: 5 });
-      const found = (search.results ?? []).find((restaurant: any) => restaurant.name?.toLowerCase() === restaurantQuery.toLowerCase()) ?? (search.results ?? [])[0];
+      const restaurantResults = search.results ?? [];
+      const exactRestaurant = restaurantResults.find((restaurant: any) => restaurant.name?.toLowerCase() === restaurantQuery.toLowerCase());
+      if (!exactRestaurant && restaurantResults.length > 1) {
+        const names = restaurantResults.map((restaurant: any, index: number) => `${index + 1}. ${restaurant.name}`).join("; ");
+        return persistTurn(`I found several matching restaurants: ${names}. Which one did you mean?`, { ...state, restaurantCandidates: restaurantResults });
+      }
+      const found = exactRestaurant ?? restaurantResults[0];
       if (!found || (search.results ?? []).length === 0) {
         return persistTurn(`I cannot find "${restaurantQuery}" in the catalogue for ${user.profile.city}.`, state, [{ name: "search_restaurants", args: { city: user.profile.city, restaurantQuery, limit: 5 }, status: "completed" }]);
       }
-      const menu = await callMcp("get_menu", { restaurantId: found.id, offset: 0, limit: 20 });
+      const dishRequest = message.match(/\b(?:want|looking\s+for|order|get)\s+(.+?)\s+from\s+/i)?.[1]?.trim();
+      const menu = await callMcp("get_menu", { restaurantId: found.id, ...(dishRequest ? { dishQuery: dishRequest } : {}), offset: 0, limit: 20 });
       const options = (menu.dishes ?? []).filter((dish: any) => dish.availability === "suitable").slice(0, 8).map((dish: any) => ({
         restaurantId: found.id, restaurantName: found.name, dishId: dish.id, dishName: dish.name, price: dish.price,
         city: found.city, dietSuitability: dish.allowed, allergens: dish.allergens, rating: dish.rating,
         deliveryEtaMinutes: dish.etaMinutes ?? found.etaMinutes
       }));
+      const exactDish = dishRequest ? options.filter((option: any) => option.dishName.toLowerCase() === dishRequest.toLowerCase()) : [];
+      const selected = exactDish.length === 1 ? exactDish[0] : null;
       const reply = options.length
-        ? `Here are actual menu options from ${found.name}. Choose a dish and quantity.`
+        ? selected ? `I found ${selected.dishName} at ₹${selected.price} from ${found.name}. Tell me a quantity or say “add it”.` : `Here are actual menu options from ${found.name}. Choose a dish and quantity.`
         : `I found ${found.name}, but there are no menu dishes suitable for your profile.`;
-      return persistTurn(reply, { ...state, activeRestaurant: found.name, candidates: options }, [
+      return persistTurn(reply, { ...state, activeRestaurant: found.name, candidates: options, selectedCandidate: selected }, [
         { name: "search_restaurants", args: { city: user.profile.city, restaurantQuery, limit: 5 }, status: "completed" },
         { name: "get_menu", args: { restaurantId: found.id, offset: 0, limit: 20 }, status: "completed" }
       ]);
@@ -940,7 +1053,10 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
         }
         try {
           individualToolInvocations++;
-          const result = await mcpClient.callTool({ name, arguments: args });
+          const toolArgs = name === "add_to_cart"
+            ? { ...args, operationId: createHash("sha256").update(`${user.id}:${requestId}:${args.dishId}:${args.quantity}`).digest("hex") }
+            : args;
+          const result = await mcpClient.callTool({ name, arguments: toolArgs });
           const output = (result as any).structuredContent ?? result;
           const serialized = JSON.stringify(output);
           messages.push({ role: "tool", tool_call_id: call.id, content: serialized });
@@ -956,6 +1072,17 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
           if (name === "place_order" && toolFailed && /additional approval|required|above your default budget|exceeds ₹2,000/i.test(String((output as any).error))) extraApprovalPromptedThisTurn = true;
           if (toolFailed) emit?.("tool_call_failed", { name, error: (output as any).error });
           else emit?.("tool_call_completed", { name, result: output });
+          if (!toolFailed && (name === "search_dishes" || name === "get_menu")) {
+            const restaurant = (output as any)?.restaurant;
+            const results = (output as any)?.results ?? (output as any)?.dishes ?? [];
+            const options = results.filter((dish: any) => dish?.id && dish?.price != null && (dish.availability === undefined || dish.availability === "suitable")).map((dish: any) => ({
+              restaurantId: dish.restaurant?.id ?? dish.restaurant_id ?? restaurant?.id,
+              restaurantName: dish.restaurant?.name ?? dish.restaurant_name ?? restaurant?.name ?? "",
+              dishId: dish.id, dishName: dish.name, price: dish.price, rating: dish.rating,
+              allergens: dish.allergens ?? [], deliveryEtaMinutes: dish.etaMinutes ?? dish.delivery_eta_minutes
+            })).filter((dish: any) => dish.restaurantId && dish.restaurantName);
+            if (options.length) nextConversationState = { ...nextConversationState, candidates: options.slice(0, 8), activeRestaurant: options[0].restaurantName };
+          }
           if (name === "view_cart" || name === "add_to_cart" || name === "update_cart_item" || name === "remove_from_cart") emit?.("cart_updated", { cart: (output as any)?.cart ?? output });
           if (name === "preview_order") emit?.("order_preview", output);
           if (name === "place_order" && (output as any)?.order) emit?.("order_placed", (output as any).order);
@@ -973,12 +1100,12 @@ async function runAgent(user: DbUser, message: string, emit?: (event: string, da
       { role: "user" as const, content: message },
       { role: "assistant" as const, content: finalReply || "I couldn't complete that request. Please try again." }
     ].slice(-12) as PersistedChatMessage[];
-    await saveConversation(pool, user.id, persisted, pendingConfirmationId, { ...conversation.state, candidates: ((conversation.state as any)?.candidates ?? []).slice(0,8), activeRestaurant: (conversation.state as any)?.activeRestaurant });
+    await saveConversation(pool, user.id, persisted, pendingConfirmationId, nextConversationState);
     const inputRate = Number(process.env.LLM_INPUT_PRICE_PER_MILLION);
     const outputRate = Number(process.env.LLM_OUTPUT_PRICE_PER_MILLION);
     const usage = usageAvailable ? { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens,
       estimatedCostUSD: Number.isFinite(inputRate) && Number.isFinite(outputRate) ? (promptTokens * inputRate + completionTokens * outputRate) / 1_000_000 : null } : null;
-    return { reply: finalReply || "I couldn't complete that request. Please try again.", options: (conversationState.candidates as any[] | undefined) ?? [], toolCalls: trace, providerRounds, usage, pendingConfirmationId };
+    return { reply: finalReply || "I couldn't complete that request. Please try again.", options: (nextConversationState.candidates as any[] | undefined) ?? [], toolCalls: trace, providerRounds, usage, pendingConfirmationId };
   } finally {
     try { await mcpClient.close(); } catch { /* transport may already be closed */ }
   }
@@ -994,7 +1121,8 @@ app.post("/api/genie/chat", authenticate, async (req: AuthRequest, res, next) =>
     const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
     if (!message) throw new ServiceError("message is required");
     if (message.length > 2000) throw new ServiceError("Please keep each message under 2,000 characters.");
-    const result = await runAgent(currentUser(req), message);
+    const requestId = typeof req.body?.requestId === "string" && req.body.requestId.length >= 8 ? req.body.requestId : randomUUID();
+    const result = await runAgent(currentUser(req), message, requestId);
     res.json(result);
   } catch (error: any) {
     if (error instanceof ServiceError) { res.status(error.status).json({ error: error.message }); return; }
@@ -1013,7 +1141,8 @@ app.post("/api/genie/chat/stream", authenticate, async (req: AuthRequest, res) =
   res.flushHeaders?.();
   emitSse(res, "started", { at: new Date().toISOString() });
   try {
-    const result = await runAgent(user, message, (event, data) => emitSse(res, event, data), true);
+    const requestId = typeof req.body?.requestId === "string" && req.body.requestId.length >= 8 ? req.body.requestId : randomUUID();
+    const result = await runAgent(user, message, requestId, (event, data) => emitSse(res, event, data), true);
     emitSse(res, "done", result);
   } catch (error: any) {
     emitSse(res, "error", { error: error.message ?? "Genie request failed", status: error.status ?? 500, providerStatus: error.providerStatus, retryAfterSeconds: error.retryAfterSeconds });
@@ -1033,8 +1162,8 @@ setInterval(() => { advanceOrderLifecycle(pool).catch((error) => console.error("
 
 app.use((error: any, _req: Request, res: Response, _next: NextFunction) => {
   if (res.headersSent) return;
-  const status = error instanceof ServiceError ? error.status : 500;
-  const message = error instanceof ServiceError ? error.message : "Internal server error";
+  const status = error instanceof ServiceError ? error.status : error instanceof IdempotencyConflictError ? error.status : 500;
+  const message = error instanceof ServiceError || error instanceof IdempotencyConflictError ? error.message : "Internal server error";
   if (status >= 500) console.error("API error:", error?.stack ?? error);
   res.status(status).json({ error: message });
 });

@@ -146,7 +146,7 @@ function App() {
     setInput(""); setBusy(true); setNotice(""); setTraces([]);
     try {
       const response = await fetch(`${API}/genie/chat/stream`, {
-        method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ message: text })
+        method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ message: text, requestId: crypto.randomUUID() })
       });
       if (!response.ok || !response.body) {
         const data = await response.json().catch(() => ({}));
@@ -177,7 +177,7 @@ function App() {
         } else if (eventName === "order_placed") {
           setPreview(null); setNotice(`Order ${payload.id} has been placed.`); refreshOrders(); refreshCart();
         } else if (eventName === "done") {
-          if (payload.reply) setMessages((current) => { const next = [...current]; const last = next[next.length - 1]; if (last?.role === "assistant" && !last.text) next[next.length - 1] = { ...last, text: payload.reply, options: payload.options ?? [] }; return next; });
+          setMessages((current) => { const next = [...current]; const last = next[next.length - 1]; if (last?.role === "assistant") next[next.length - 1] = { ...last, text: last.text || payload.reply || "", options: payload.options ?? last.options ?? [] }; return next; });
           refreshCart(); refreshOrders();
         } else if (eventName === "error") {
           setMessages((current) => { const next = [...current]; const last = next[next.length - 1]; if (last?.role === "assistant") next[next.length - 1] = { ...last, text: payload.error || "Genie couldn't complete that request." }; return next; });
