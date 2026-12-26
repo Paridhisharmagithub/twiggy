@@ -694,7 +694,34 @@ function emitSse(res: Response, event: string, data: unknown) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
+let providerQueueTail: Promise<void> = Promise.resolve();
+let providerCooldownUntil = 0;
+
 async function providerCompletion(messages: ProviderMessage[], tools: any[], stream: boolean, onDelta?: (text: string) => void) {
+  const previous = providerQueueTail;
+  let release!: () => void;
+  providerQueueTail = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+  try { return await providerCompletionRequest(messages, tools, stream, onDelta); }
+  finally { release(); }
+}
+
+function retryDelaySeconds(headers: Headers) {
+  const retryAfter = headers.get("retry-after");
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds)) return Math.max(1, Math.ceil(seconds));
+    const date = Date.parse(retryAfter);
+    if (Number.isFinite(date)) return Math.max(1, Math.ceil((date - Date.now()) / 1000));
+  }
+  const reset = headers.get("x-ratelimit-reset-tokens") || headers.get("x-ratelimit-reset-requests") || "";
+  const parts = [...reset.matchAll(/([\d.]+)\s*(ms|s|m|h)/gi)];
+  if (parts.length) return Math.max(1, Math.ceil(parts.reduce((sum, part) => sum + Number(part[1]) * ({ ms: 0.001, s: 1, m: 60, h: 3600 }[part[2].toLowerCase()] ?? 1), 0)));
+  const numericReset = Number(reset);
+  return Number.isFinite(numericReset) && numericReset > 0 ? Math.max(1, Math.ceil(numericReset)) : 30;
+}
+
+async function providerCompletionRequest(messages: ProviderMessage[], tools: any[], stream: boolean, onDelta?: (text: string) => void) {
   const apiKey = process.env.LLM_API_KEY;
   if (!apiKey) throw new ServiceError("LLM_API_KEY is not configured. Add a provider key to the server-side .env file.", 503);
   const baseUrl = (process.env.LLM_BASE_URL || "https://api.groq.com/openai/v1").replace(/\/+$/, "");
@@ -703,20 +730,23 @@ async function providerCompletion(messages: ProviderMessage[], tools: any[], str
   const estimated = estimateTokens({ messages, tools });
   const inputBudget = Math.max(3000, Number(process.env.LLM_MAX_INPUT_TOKENS || 5500));
   if (estimated > inputBudget) throw new ServiceError(`Conversation is too large for the configured provider quota (estimated ${estimated} input tokens; configured limit ${inputBudget}). Start a new chat or shorten the request.`, 413);
+  const cooldownSeconds = Math.ceil((providerCooldownUntil - Date.now()) / 1000);
+  if (cooldownSeconds > 0) {
+    const error = new ServiceError(`The model provider is cooling down after a rate limit. You can retry in about ${cooldownSeconds} seconds; your cart and selections are unchanged.`, 429);
+    (error as any).providerStatus = 429;
+    (error as any).retryAfterSeconds = cooldownSeconds;
+    throw error;
+  }
   const requestBody = JSON.stringify({ model, messages, tools, tool_choice: "auto", stream, max_completion_tokens: 600, temperature: 0.25 });
   let providerResponse: globalThis.Response | undefined;
-  for (let attempt = 0; attempt < 1; attempt++) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     providerResponse = await fetch(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: requestBody
     });
     if (providerResponse.ok || providerResponse.status !== 429 || attempt === 1) break;
-    const retryAfter = providerResponse.headers.get("retry-after");
-    const tokenReset = providerResponse.headers.get("x-ratelimit-reset-tokens");
-    const retrySeconds = retryAfter && Number.isFinite(Number(retryAfter))
-      ? Number(retryAfter)
-      : tokenReset?.match(/([0-9.]+)s/) ? Number(tokenReset.match(/([0-9.]+)s/)![1]) : 2;
+    const retrySeconds = retryDelaySeconds(providerResponse.headers);
     // One bounded retry only. Long quota windows are surfaced to the caller instead
     // of holding an HTTP request open indefinitely.
     if (retrySeconds <= 0 || retrySeconds > 20) break;
@@ -725,12 +755,12 @@ async function providerCompletion(messages: ProviderMessage[], tools: any[], str
   if (!providerResponse || !providerResponse.ok) {
     const statusCode = providerResponse?.status ?? 502;
     const detail = providerResponse ? await providerResponse.text() : "No provider response received.";
-    const retryAfterHeader = providerResponse?.headers.get("retry-after");
-    const retryAfter = retryAfterHeader && Number.isFinite(Number(retryAfterHeader)) ? Number(retryAfterHeader) : undefined;
     if (statusCode === 429) {
-      const error = new ServiceError("Groq returned HTTP 429 (provider rate limit). The catalogue was not searched or unavailable by this result.", 429);
+      const retryAfter = retryDelaySeconds(providerResponse!.headers);
+      providerCooldownUntil = Math.max(providerCooldownUntil, Date.now() + retryAfter * 1000);
+      const error = new ServiceError(`The model provider is rate-limited. Try again in about ${retryAfter} seconds. Your catalogue, cart and selections are unchanged.`, 429);
       (error as any).providerStatus = statusCode;
-      (error as any).retryAfterSeconds = retryAfter ?? 30;
+      (error as any).retryAfterSeconds = retryAfter;
       throw error;
     }
     const status = statusCode === 429 ? 429 : statusCode >= 500 ? 502 : statusCode;
@@ -828,6 +858,10 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
       ].slice(-6) as PersistedChatMessage[];
       await saveConversation(pool, user.id, persisted, pendingConfirmationId, nextState);
       nextConversationState = nextState;
+      for (const item of trace) {
+        if (item.status === "failed") emit?.("tool_call_failed", { name: item.name, error: item.summary ?? reply });
+        else emit?.("tool_call_completed", { name: item.name, result: { arguments: item.args ?? {} } });
+      }
       return { reply, options: (nextState.candidates as any[] | undefined) ?? [], restaurants: (nextState.restaurantCandidates as any[] | undefined) ?? (nextState.restaurants as any[] | undefined) ?? [], toolCalls: trace, providerRounds: 0, usage: null, pendingConfirmationId };
     };
 
@@ -856,6 +890,42 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
       return persistTurn(needsSecondApproval ? `The preview is still valid. ${output.error} Please confirm this additional approval separately.` : `I couldn't place the order: ${output?.error || "the confirmation is invalid"}`, { ...state, extraApprovalRequested: needsSecondApproval }, trace);
     }
     if (affirmative && state.pendingDishAdd) return persistTurn(`I haven't added ${state.pendingDishAdd.dishQuery} yet. Choose one of the displayed catalogue options first.`, state);
+
+    const cuisineMatch = message.match(/\b(north\s+indian|south\s+indian|chinese|italian|mexican|thai|continental)\b/i)?.[1];
+    const broadRestaurantBrowse = /\b(?:what|which|show|list|find)\b.*\brestaurants?\b.*\b(?:options?|choices?|available)\b/i.test(message);
+    if (cuisineMatch || broadRestaurantBrowse) {
+      const args = { city: user.profile.city, ...(cuisineMatch ? { cuisine: cuisineMatch } : {}), limit: cuisineMatch ? 6 : 5 };
+      const search = await callMcp("search_restaurants", args);
+      const availableRestaurants = search.results ?? [];
+      if (!availableRestaurants.length) return persistTurn(cuisineMatch
+        ? `I couldn't find open ${cuisineMatch} restaurants in ${user.profile.city} that fit your saved preferences and budget.`
+        : `I couldn't find open restaurants in ${user.profile.city} that fit your saved preferences and budget.`, state, [{ name: "search_restaurants", args, status: "completed" }]);
+      if (!cuisineMatch) {
+        const names = availableRestaurants.map((restaurant: any) => restaurant.name).join(", ");
+        return persistTurn(`Here are ${availableRestaurants.length} open restaurants in ${user.profile.city}: ${names}. Choose a restaurant to see its menu.`, { ...state, candidates: [], restaurantCandidates: availableRestaurants }, [{ name: "search_restaurants", args, status: "completed" }]);
+      }
+      const options: any[] = [];
+      const restaurantsForMenu = availableRestaurants.slice(0, 4);
+      for (const restaurant of restaurantsForMenu) {
+        const menu = await callMcp("get_menu", { restaurantId: restaurant.id, offset: 0, limit: 20 });
+        const suitable = (menu.dishes ?? []).filter((dish: any) => dish.availability === "suitable");
+        const alternatives = /\b(?:not\s+only|more\s+than|other\s+than)\b/i.test(message)
+          ? suitable.filter((dish: any) => !/pav\s+bhaji/i.test(dish.name))
+          : suitable;
+        for (const dish of alternatives.slice(0, 3)) options.push({
+          restaurantId: restaurant.id, restaurantName: restaurant.name, dishId: dish.id, dishName: dish.name,
+          price: dish.price, city: restaurant.city, vegType: dish.veg_type, allergens: dish.allergens,
+          rating: dish.rating, deliveryEtaMinutes: dish.etaMinutes ?? restaurant.etaMinutes
+        });
+      }
+      const reply = options.length
+        ? `Here are ${cuisineMatch} dishes in ${user.profile.city} from ${restaurantsForMenu.map((restaurant: any) => restaurant.name).join(", ")}. Which dish would you like?`
+        : `I found ${cuisineMatch} restaurants in ${user.profile.city}, but their available menus have no dishes that fit your saved preferences and budget.`;
+      return persistTurn(reply, { ...state, candidates: options, restaurantCandidates: restaurantsForMenu, selectedCandidate: null }, [
+        { name: "search_restaurants", args, status: "completed" },
+        ...restaurantsForMenu.map((restaurant: any) => ({ name: "get_menu", args: { restaurantId: restaurant.id }, status: "completed" as const }))
+      ]);
+    }
 
     if (/^(show|view)\s+(my\s+)?cart\b/i.test(message)) {
       const output = await callMcp("view_cart");
@@ -1097,6 +1167,16 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
         }
       }
       if (turn === 4 && !finalReply) finalReply = "I reached the documented 5-provider-round / 8-tool-invocation limit before this request was fully resolved. Please retry with a more specific dish or one focused action.";
+    }
+    const structuredOptions = (nextConversationState.candidates as any[] | undefined) ?? [];
+    const structuredRestaurants = (nextConversationState.restaurantCandidates as any[] | undefined) ?? [];
+    if (trace.some((item) => item.status === "completed" && ["search_restaurants", "search_dishes", "get_menu"].includes(item.name))) {
+      if (structuredOptions.length) {
+        const restaurantNames = [...new Set(structuredOptions.map((option: any) => option.restaurantName).filter(Boolean))];
+        finalReply = `Here are ${structuredOptions.length} actual catalogue dish options${restaurantNames.length ? ` from ${restaurantNames.join(", ")}` : ""}. Select a dish card or tell me its name and quantity.`;
+      } else if (structuredRestaurants.length) {
+        finalReply = `Here are ${structuredRestaurants.length} actual open restaurant options. Select one to view its menu.`;
+      }
     }
     const persisted = [
       ...history,

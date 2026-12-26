@@ -221,7 +221,7 @@ By default it runs the first 25 supplied intents. To run all 40:
 EVAL_LIMIT=40 npm run eval
 ```
 
-To slow the evaluation between provider scenarios, set `EVAL_DELAY_MS` (default `8000`). Provider calls are token-bounded and make at most one short retry when a rate-limit response includes a short `Retry-After`/reset window. If the provider reports a longer quota window, the request fails clearly instead of holding the connection indefinitely. The script writes `evals/results/latest.json` and `evals/results/latest.md`. It records success/failure, safety findings, tool calls, latency and token usage when returned by the provider. Cost is only calculated when token usage is returned and both token-price environment variables are configured; otherwise cost is reported as unavailable rather than fabricated.
+To slow the evaluation between provider scenarios, set `EVAL_DELAY_MS` (default `8000`). Provider calls are token-bounded and serialized per API process. A short `Retry-After`/reset window is retried once; longer windows are surfaced and shared as a cooldown so incoming chats do not keep hitting the provider. Restaurant browsing, cuisine browsing, exact dish selection, cart changes, previews and confirmations use deterministic MCP paths and do not call Groq. The script writes `evals/results/latest.json` and `evals/results/latest.md`. It records success/failure, safety findings, tool calls, latency and token usage when returned by the provider. Cost is only calculated when token usage is returned and both token-price environment variables are configured; otherwise cost is reported as unavailable rather than fabricated.
 
 ## Deployment
 
