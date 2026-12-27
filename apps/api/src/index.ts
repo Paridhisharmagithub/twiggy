@@ -31,6 +31,8 @@ if (!databasePool) {
   process.exit(1);
 }
 
+console.log("CORS allowed origins:", allowedOrigins);
+
 const pool = databasePool;
 const orderTransitionDelaySeconds = Number(process.env.ORDER_TRANSITION_DELAY_SECONDS || 45);
 if (!Number.isFinite(orderTransitionDelaySeconds) || orderTransitionDelaySeconds < 1) throw new Error("ORDER_TRANSITION_DELAY_SECONDS must be a positive number.");
