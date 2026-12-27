@@ -18,6 +18,7 @@ import {
 import { restaurants, dishes, dishAllowed, haversineKm, travelMinutes, type Profile, type Dish, type Restaurant } from "./store.js";
 import { RequestToolCache } from "./toolCache.js";
 import { resolveCandidateSelection, parseCartQuantityChange } from "./selection.js";
+import { createServer } from "node:http";
 
 const app = express();
 app.disable("x-powered-by");
@@ -1256,8 +1257,10 @@ app.use((error: any, _req: Request, res: Response, _next: NextFunction) => {
 const port = Number(process.env.PORT || 3001);
 const host = "0.0.0.0";
 
-const server = app.listen(port, host, () => {
-  console.log(`Twiggy API listening on ${host}:${port}`);
+const server = createServer(app);
+
+server.listen(port, host, () => {
+  console.log(`Twiggy API listening on http://${host}:${port}`);
 });
 
 let isShuttingDown = false;
