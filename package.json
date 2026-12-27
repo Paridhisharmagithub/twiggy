@@ -10,7 +10,11 @@
     "test": "npm run test -w @twiggy/api",
     "eval": "npm run eval -w @twiggy/api",
     "db:migrate": "npm run db:migrate -w @twiggy/api",
-    "db:seed": "npm run db:seed -w @twiggy/api"
+    "db:seed": "npm run db:seed -w @twiggy/api",
+    "env:check": "node scripts/check-env.mjs",
+    "test:live:auth": "node scripts/auth-acceptance.mjs",
+    "test:live:mcp": "node scripts/mcp-acceptance.mjs",
+    "test:live:assignment": "node scripts/live-acceptance.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"
