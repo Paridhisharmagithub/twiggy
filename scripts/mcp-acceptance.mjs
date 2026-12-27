@@ -29,15 +29,24 @@ try {
   const required = ["search_restaurants", "get_menu", "add_to_cart", "view_cart", "preview_order", "place_order", "track_order", "cancel_order"];
   const missing = required.filter((name) => !tools.some((tool) => tool.name === name));
   if (missing.length) throw new Error(`MCP tools missing: ${missing.join(", ")}`);
+  const dishTool = tools.find((tool) => tool.name === "search_dishes");
+  const restaurantTool = tools.find((tool) => tool.name === "search_restaurants");
+  if (!dishTool?.inputSchema?.properties?.minSpice || !dishTool.inputSchema.properties.excludeAllergens || (dishTool.inputSchema.required ?? []).includes("dishQuery")) throw new Error("search_dishes MCP schema is missing optional metadata filters.");
+  if (!restaurantTool?.inputSchema?.properties?.minSpice || !restaurantTool.inputSchema.properties.excludeAllergens) throw new Error("search_restaurants MCP schema is missing metadata/allergen filters.");
 
   const call = async (name, args = {}) => resultData(await client.callTool({ name, arguments: args }));
   const restaurantSearch = await call("search_restaurants", { city: "Bengaluru", restaurantQuery: "Sweet Corner 85", limit: 5 });
   const dishSearch = await call("search_dishes", { dishQuery: "Masala Dosa", city: "Bengaluru", veg: true, limit: 10 });
+  const filteredRestaurants = await call("search_restaurants", { city: "Bengaluru", dishQuery: "Masala Dosa", veg: true, minSpice: 4, maxPrice: 300, maxEta: 30, excludeAllergens: ["groundnut"], limit: 10 });
   const menu = await call("get_menu", { restaurantId: "R085", dishQuery: "Medu Vada", offset: 0, limit: 10 });
   const medu = menu.dishes?.find((dish) => dish.id === "D2106" && dish.price === 341 && dish.availability === "suitable");
   const dosa = dishSearch.results?.find((item) => (item.dish?.id ?? item.id) === "D2101");
   if (!restaurantSearch.results?.some((result) => result.id === "R085")) throw new Error("Restaurant search did not find Sweet Corner 85.");
   if (!dosa || !medu) throw new Error("Dish search/menu did not return the expected suitable catalogue records.");
+  const forwardedDishes = (filteredRestaurants.results || []).flatMap((restaurant) => restaurant.dishes || []);
+  if (!forwardedDishes.length || forwardedDishes.some((dish) => dish.spice_level < 4 || dish.price > 300 || dish.etaMinutes > 30 || dish.veg_type !== "veg" || dish.allergens.some((allergen) => /peanut|groundnut/i.test(allergen)))) {
+    throw new Error("search_restaurants did not forward the structured filters to searchDishes.");
+  }
 
   const firstAdd = await call("add_to_cart", { dishId: "D2101", quantity: 1, operationId: crypto.randomUUID() });
   const secondAdd = await call("add_to_cart", { dishId: "D2106", quantity: 1, operationId: crypto.randomUUID() });

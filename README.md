@@ -4,6 +4,14 @@
 
 Twiggy Genie lets users discover restaurants, explore menus, customize their food preferences and place orders through conversation. Users can interact with Genie through the web application or connect external MCP-compatible assistants to the same ordering capabilities.
 
+<div align="center">
+
+[![Twiggy Genie Homepage](docs/screenshots/homepage-twiggy.png)](https://twiggy-chi-ruby.vercel.app/)
+
+*Explore Twiggy Genie — a smarter way to order food.*
+
+</div>
+
 ## Live Deployment
 
 The project is deployed and accessible through the following services.
@@ -413,6 +421,12 @@ Live MCP acceptance tests:
 
 ```bash
 npm run test:live:mcp
+```
+
+Live structured Genie search acceptance tests (five natural-language prompts, actual MCP arguments/results, and request-specific allergen carry-through):
+
+```bash
+npm run test:live:search
 ```
 
 End-to-end Genie ordering scenario:

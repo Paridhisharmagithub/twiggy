@@ -22,6 +22,7 @@ const scenarios = [
 ];
 
 let lastResult;
+const observedArgs = [];
 for (const scenario of scenarios) {
   lastResult = await request("/api/genie/chat", {
     method: "POST", headers: auth, body: JSON.stringify({ message: scenario.message })
@@ -29,6 +30,7 @@ for (const scenario of scenarios) {
   const call = lastResult.toolCalls?.find((item) => item.name === "search_dishes");
   assert(call?.status === "completed", `Genie did not execute search_dishes for: ${scenario.message}`);
   assert(scenario.check(call.args), `Incorrect MCP search_dishes arguments for: ${scenario.message}`);
+  observedArgs.push({ message: scenario.message, args: call.args });
   assert(!String(call.args.dishQuery || "").toLowerCase().includes("spicy"), "Genie searched for the literal dish name spicy.");
   if (scenario.combined) {
     assert(lastResult.options.length > 0, "Combined search returned no matching catalogue dishes.");
@@ -54,5 +56,5 @@ console.log(JSON.stringify({
   combinedMatchCount: lastResult.options.length,
   firstCandidateId: candidate.dishId,
   cartPreservedRequestExclusion: true,
-  mcpArguments: scenarios.map((scenario) => ({ message: scenario.message, tool: "search_dishes", args: scenario === scenarios[4] ? "exact combined filters verified" : "scenario-specific filters verified" }))
+  mcpArguments: observedArgs
 }, null, 2));

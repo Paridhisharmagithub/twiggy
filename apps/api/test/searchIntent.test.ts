@@ -21,6 +21,10 @@ test("very spicy vegetarian request uses spice level five", () => {
   });
 });
 
+test("moderately spicy request uses spice level three", () => {
+  assert.equal(parseStructuredFoodSearch("Find moderately spicy vegetarian food.", profile.city)?.minSpice, 3);
+});
+
 test("spicy request with a delivery limit maps to an ETA filter", () => {
   assert.deepEqual(parseStructuredFoodSearch("Find something spicy within 30 minutes.", profile.city), {
     city: "Bengaluru", minSpice: 4, maxEta: 30, limit: 10

@@ -220,11 +220,12 @@ async function createOrderForUser(user: DbUser, args: { confirmationId: string; 
        VALUES($1,$2,$3,$4,'PLACED',now()+($5::double precision * interval '1 second'),now()+($6::text||' minutes')::interval)`,
       [orderId, user.id, validation.restaurantId, validation.totalPaise, orderTransitionDelaySeconds, Math.max(eta, prepMinutes)]
     );
+    const validatedRestrictions = new Map(validation.snapshot.map((line) => [line.dishId, line.excludeAllergens]));
     for (const line of lines) {
       const dish = dishById(line.dishId)!;
       await client.query(
         "INSERT INTO order_items(order_id,dish_id,quantity,price_paise,excluded_allergens) VALUES($1,$2,$3,$4,$5::jsonb)",
-        [orderId, line.dishId, line.quantity, rupeesToPaise(dish.price), JSON.stringify(normalizeExcludedAllergens(line.excludeAllergens ?? []))]
+        [orderId, line.dishId, line.quantity, rupeesToPaise(dish.price), JSON.stringify(validatedRestrictions.get(line.dishId) ?? [])]
       );
     }
     await client.query(

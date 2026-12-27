@@ -332,7 +332,8 @@ export async function advanceOrderLifecycle(
 export async function resetConversation(pool: Pool, userId: string) {
   await pool.query(
     `INSERT INTO user_conversations(user_id,history,pending_confirmation_id,state) VALUES($1,'[]'::jsonb,NULL,'{}'::jsonb)
-     ON CONFLICT(user_id) DO UPDATE SET history='[]'::jsonb,pending_confirmation_id=NULL,state='{}'::jsonb,updated_at=now()`, [userId]
+     ON CONFLICT(user_id) DO UPDATE SET history='[]'::jsonb,pending_confirmation_id=NULL,
+       state=jsonb_build_object('activeExcludeAllergens',COALESCE(user_conversations.state->'activeExcludeAllergens','[]'::jsonb)),updated_at=now()`, [userId]
   );
   await pool.query("UPDATE order_confirmations SET used_at=now() WHERE user_id=$1 AND used_at IS NULL", [userId]);
 }
