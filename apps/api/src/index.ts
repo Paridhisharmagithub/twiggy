@@ -31,6 +31,8 @@ if (!databasePool) {
 }
 
 const pool = databasePool;
+const orderTransitionDelaySeconds = Number(process.env.ORDER_TRANSITION_DELAY_SECONDS || 45);
+if (!Number.isFinite(orderTransitionDelaySeconds) || orderTransitionDelaySeconds < 1) throw new Error("ORDER_TRANSITION_DELAY_SECONDS must be a positive number.");
 await runMigrations(pool);
 await pool.query("SELECT 1");
 
@@ -205,8 +207,8 @@ async function createOrderForUser(user: DbUser, args: { confirmationId: string; 
     orderId = `ORD-${randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
     await client.query(
       `INSERT INTO orders(id,user_id,restaurant_id,total_paise,status,next_transition_at,estimated_delivery_at)
-       VALUES($1,$2,$3,$4,'PLACED',now()+interval '45 seconds',now()+($5::text||' minutes')::interval)`,
-      [orderId, user.id, validation.restaurantId, validation.totalPaise, Math.max(eta, prepMinutes)]
+       VALUES($1,$2,$3,$4,'PLACED',now()+($5::double precision * interval '1 second'),now()+($6::text||' minutes')::interval)`,
+      [orderId, user.id, validation.restaurantId, validation.totalPaise, orderTransitionDelaySeconds, Math.max(eta, prepMinutes)]
     );
     for (const line of lines) {
       const dish = dishById(line.dishId)!;
@@ -1241,7 +1243,7 @@ app.all("/mcp", authenticate, async (req: AuthRequest, res, next) => {
   } catch (error) { next(error); }
 });
 
-setInterval(() => { advanceOrderLifecycle(pool).catch((error) => console.error("Order simulator error:", error?.message ?? error)); }, 10_000).unref();
+setInterval(() => { advanceOrderLifecycle(pool, orderTransitionDelaySeconds).catch((error) => console.error("Order simulator error:", error?.message ?? error)); }, 10_000).unref();
 
 app.use((error: any, _req: Request, res: Response, _next: NextFunction) => {
   if (res.headersSent) return;
@@ -1252,7 +1254,37 @@ app.use((error: any, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 const port = Number(process.env.PORT || 3001);
-const server = app.listen(port, () => console.log(`Twiggy API listening on http://localhost:${port}`));
-const shutdown = async () => { server.close(); await pool.end(); process.exit(0); };
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+const host = "0.0.0.0";
+
+const server = app.listen(port, host, () => {
+  console.log(`Twiggy API listening on ${host}:${port}`);
+});
+
+let isShuttingDown = false;
+
+const shutdown = (signal: string) => {
+  if (isShuttingDown) return;
+
+  isShuttingDown = true;
+  console.log(`${signal} received. Shutting down gracefully...`);
+
+  server.close(async (error) => {
+    if (error) {
+      console.error("Error closing HTTP server:", error);
+    }
+
+    try {
+      await pool.end();
+      console.log("Database connection pool closed.");
+    } catch (dbError) {
+      console.error("Error closing database pool:", dbError);
+    }
+
+    process.exit(error ? 1 : 0);
+  });
+};
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+
+
