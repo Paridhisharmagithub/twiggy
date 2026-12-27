@@ -71,19 +71,33 @@ The web app is available at `http://localhost:5173`; the API is at `http://local
 | `VITE_API_BASE_URL` | Optional frontend API base URL. Defaults to `/api` for the Vite proxy; set to `https://your-api-host/api` when frontend and API are deployed separately. |
 | `TWIGGY_API_URL` | Public/base URL used by the server-side Genie MCP client. Locally `http://localhost:3001`. |
 | `CORS_ORIGIN` | Comma-separated allowed browser origins. |
-| `DATABASE_URL` | PostgreSQL/Neon connection URI. Required; the API refuses to start without it. |
+| `DATABASE_URL` | Pooled PostgreSQL/Neon connection URI used by normal API requests. Required; the API refuses to start without it. |
+| `DATABASE_URL_UNPOOLED` | Direct/unpooled PostgreSQL/Neon URI used by migrations and catalogue seeding. Required by `db:migrate` and `db:seed`. |
 | `DATABASE_SSL` | Set `true` for Neon/TLS connections. |
 | `DATABASE_POOL_MAX` | PostgreSQL pool maximum (default `8`). |
 | `DELIVERY_SPEED_KMH` | Configurable travel-speed assumption for ETA (default `30`). |
+| `ORDER_TRANSITION_DELAY_SECONDS` | Delay between persisted order status transitions (default `45`, minimum `1`). |
 | `EVAL_LIMIT` | Number of live sample intents to run (default `25`, maximum `40`). |
 | `EVAL_DELAY_MS` | Delay between evaluation scenarios (default `8000` ms). |
 | `LLM_API_KEY` | Server-side key for the configured model provider. |
 | `LLM_BASE_URL` | OpenAI-compatible API base URL (default `https://api.groq.com/openai/v1`). |
 | `LLM_MODEL` | Provider model identifier. |
+| `LLM_MAX_INPUT_TOKENS` | Prompt input token budget (default `5500`; application minimum `3000`). |
 | `LLM_INPUT_PRICE_PER_MILLION` | Optional provider input-token price in USD per million tokens. |
 | `LLM_OUTPUT_PRICE_PER_MILLION` | Optional provider output-token price in USD per million tokens. |
 
-Do not commit `.env` or put provider/database credentials in frontend environment variables. For Neon, use the connection string from the Neon dashboard. `DATABASE_URL` must be a valid PostgreSQL URI; branch IDs and host IP addresses are not substitutes for it.
+Run `npm run env:check` from the repository root to check required credentials, PostgreSQL URL formats, and Neon pooled/direct hostname roles. The command reports variable names and validation status only; it never prints configured values. Production must provide the database URLs and all three `LLM_*` provider settings. Missing provider credentials return a clear service error; Twiggy does not switch to a mock provider.
+
+### Live acceptance commands
+
+- `npm run test:live:auth` creates fresh Neon-backed users and checks evaluation profiles, valid/invalid tokens, profile edits, per-user cart isolation, and session revocation.
+- `npm run test:live:mcp` uses the official MCP SDK, exercises the catalogue/cart/order tools, waits for one persisted lifecycle transition, and cancels its test order. It requires a running API and a working Neon connection.
+- `npm run test:live:assignment` runs the exact eight-turn Genie order scenario. It uses the configured Groq provider and can create an order if the scenario reaches explicit confirmation.
+- `npm run eval` runs up to `EVAL_LIMIT` live Genie scenarios and writes `evals/results/latest.json` and `latest.md`. A provider HTTP 429 marks the remaining scenarios blocked and stops further provider calls.
+
+Acceptance checks run on 2026-12-26: 22 unit tests passed; API and frontend production builds passed; Neon migrations completed; seeding reported 120 restaurants and 3,000 dishes; authentication smoke checks passed; and the official MCP SDK check found all eight required tools, created a ₹613 order from `D2101` and `D2106`, observed `PLACED` → `ACCEPTED` with `ORDER_TRANSITION_DELAY_SECONDS=2`, then cancelled it. The 25-case Genie evaluation executed one scenario (failed its expected outcome) and marked 24 blocked after Groq HTTP 429. The exact eight-turn Genie acceptance flow was blocked at its first turn by the same provider rate limit. No deployment was performed.
+
+Do not commit `.env` or put provider/database credentials in frontend environment variables. For Neon, use the pooled connection string from the Neon dashboard for `DATABASE_URL` and the direct connection string for `DATABASE_URL_UNPOOLED`. Both must be valid PostgreSQL URIs; branch IDs and host IP addresses are not substitutes for them.
 
 ## Database and catalogue
 

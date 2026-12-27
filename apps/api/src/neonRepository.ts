@@ -281,20 +281,34 @@ export async function cancelOrderForUser(pool: Pool, userId: string, orderId: st
   return result.rowCount ? getOrderForUser(pool, userId, orderId) : undefined;
 }
 
-export async function advanceOrderLifecycle(pool: Pool) {
+export async function advanceOrderLifecycle(
+  pool: Pool,
+  transitionDelaySeconds = 45
+) {
+  if (
+    !Number.isFinite(transitionDelaySeconds) ||
+    transitionDelaySeconds < 1
+  ) {
+    throw new Error("transitionDelaySeconds must be a positive number.");
+  }
+
   await pool.query(
     `UPDATE orders SET
-       status=CASE status
+       status = CASE status
          WHEN 'PLACED' THEN 'ACCEPTED'
          WHEN 'ACCEPTED' THEN 'PREPARING'
          WHEN 'PREPARING' THEN 'OUT_FOR_DELIVERY'
          WHEN 'OUT_FOR_DELIVERY' THEN 'DELIVERED'
-         ELSE status END,
-       next_transition_at=CASE status
+         ELSE status
+       END,
+       next_transition_at = CASE status
          WHEN 'OUT_FOR_DELIVERY' THEN NULL
-         ELSE now()+interval '45 seconds' END
-     WHERE next_transition_at IS NOT NULL AND next_transition_at<=now()
-       AND status IN ('PLACED','ACCEPTED','PREPARING','OUT_FOR_DELIVERY')`
+         ELSE now() + ($1::double precision * interval '1 second')
+       END
+     WHERE next_transition_at IS NOT NULL
+       AND next_transition_at <= now()
+       AND status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY')`,
+    [transitionDelaySeconds]
   );
 }
 

@@ -2,15 +2,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { Pool } from "pg";
 
-export function createDatabasePool() {
-  const connectionString = process.env.DATABASE_URL?.trim();
-  if (!connectionString) return undefined;
+export function createDatabasePool(
+  connectionString = process.env.DATABASE_URL,
+  variableName = "DATABASE_URL"
+) {
+  const normalizedConnectionString = connectionString?.trim();
+  if (!normalizedConnectionString) return undefined;
   let parsed: URL;
-  try { parsed = new URL(connectionString); }
-  catch { throw new Error("DATABASE_URL must be a valid PostgreSQL connection URI."); }
-  if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) throw new Error("DATABASE_URL must use the postgres:// or postgresql:// protocol.");
+  try { parsed = new URL(normalizedConnectionString); }
+  catch { throw new Error(`${variableName} must be a valid PostgreSQL connection URI.`); }
+  if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) throw new Error(`${variableName} must use the postgres:// or postgresql:// protocol.`);
   return new Pool({
-    connectionString,
+    connectionString: normalizedConnectionString,
     ssl: process.env.DATABASE_SSL === "true" ? { rejectUnauthorized: false } : undefined,
     max: Number(process.env.DATABASE_POOL_MAX || 8),
     idleTimeoutMillis: 30_000,
