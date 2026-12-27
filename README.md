@@ -6,7 +6,7 @@ Twiggy Genie lets users discover restaurants, explore menus, customize their foo
 
 <div align="center">
 
-[![Twiggy Genie Homepage](docs/screenshots/homepage-twiggy.png)](https://twiggy-chi-ruby.vercel.app/)
+[![Twiggy Genie Homepage](docs/screenshot/homepage-twiggy.png)](https://twiggy-chi-ruby.vercel.app/)
 
 *Explore Twiggy Genie — a smarter way to order food.*
 
