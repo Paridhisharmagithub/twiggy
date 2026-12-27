@@ -11,13 +11,14 @@ import { z } from "zod";
 import { createDatabasePool, runMigrations } from "./db.js";
 import {
   addCartItem, cancelOrderForUser, clearCart, createAccount, createConfirmation, createEvalUser,
-  findUserByToken, getCartItems, getOrderForUser, listOrdersForUser, loadConversation, loginAccount,
+  findUserByToken, getCartItems, getOrderForUser, listOrdersForUser, loadConversation, loadSearchExclusions, loginAccount,
   removeCartItem, revokeSession, saveConversation, setCartQuantity, advanceOrderLifecycle,
-  resetConversation, updateUserProfile, IdempotencyConflictError, type DbUser, type ChatMessage as PersistedChatMessage
+  resetConversation, saveSearchExclusions, updateUserProfile, IdempotencyConflictError, type DbUser, type ChatMessage as PersistedChatMessage
 } from "./neonRepository.js";
 import { restaurants, dishes, dishAllowed, haversineKm, travelMinutes, type Profile, type Dish, type Restaurant } from "./store.js";
 import { RequestToolCache } from "./toolCache.js";
 import { resolveCandidateSelection, parseCartQuantityChange } from "./selection.js";
+import { dishAllowedWithExclusions, dishNameMatches, normalizeExcludedAllergens, parseStructuredFoodSearch, searchCatalogueDishes, type DishSearchArgs } from "./searchIntent.js";
 import { createServer } from "node:http";
 
 const app = express();
@@ -108,11 +109,14 @@ function estimateRestaurantEta(restaurant: Restaurant, profile: Profile, eligibl
 
 async function readCartForUser(user: DbUser) {
   const lines = await getCartItems(pool, user.id);
+  const activeExclusions = await loadSearchExclusions(pool, user.id);
   const items = lines.map((line) => {
     const dish = dishById(line.dishId);
     if (!dish) return undefined;
-    return { dishId: line.dishId, quantity: line.quantity, dish: safeDish(dish, user.profile), lineTotal: Number((dish.price * line.quantity).toFixed(2)) };
-  }).filter(Boolean) as Array<{ dishId: string; quantity: number; dish: ReturnType<typeof safeDish>; lineTotal: number }>;
+    const exclusions = normalizeExcludedAllergens([...activeExclusions, ...line.excludeAllergens]);
+    const effectiveProfile = { ...user.profile, allergens: normalizeExcludedAllergens([...(user.profile.allergens ?? []), ...exclusions]) };
+    return { dishId: line.dishId, quantity: line.quantity, dish: safeDish(dish, effectiveProfile), excludeAllergens: exclusions, lineTotal: Number((dish.price * line.quantity).toFixed(2)) };
+  }).filter(Boolean) as Array<{ dishId: string; quantity: number; dish: ReturnType<typeof safeDish>; excludeAllergens: string[]; lineTotal: number }>;
   const total = items.reduce((sum, item) => sum + item.lineTotal, 0);
   const restaurant = items.length ? restaurantById(items[0].dish.restaurant_id) : undefined;
   const eta = restaurant ? (() => {
@@ -124,14 +128,14 @@ async function readCartForUser(user: DbUser) {
   return { userId: user.id, items, total: Number(total.toFixed(2)), restaurant: restaurant ? safeRestaurant(restaurant) : undefined, etaMinutes: eta };
 }
 
-function validateDishForUser(dish: Dish, user: DbUser) {
-  if (!dishAllowed(dish, user.profile)) throw new ServiceError("This dish conflicts with your dietary preferences or declared allergens.", 409);
+function validateDishForUser(dish: Dish, user: DbUser, excludeAllergens: string[] = []) {
+  if (!dishAllowedWithExclusions(dish, user.profile, excludeAllergens)) throw new ServiceError("This dish conflicts with your dietary preferences or declared/requested allergens.", 409);
   const restaurant = restaurantById(dish.restaurant_id);
   if (!restaurant?.is_open) throw new ServiceError("This restaurant is currently closed and cannot accept orders.", 409);
   return restaurant;
 }
 
-async function validateCartForUser(user: DbUser, lines: Array<{ dishId: string; quantity: number }>) {
+async function validateCartForUser(user: DbUser, lines: Array<{ dishId: string; quantity: number; excludeAllergens?: string[] }>, activeExclusions: string[] = []) {
   if (!lines.length) throw new ServiceError("Your cart is empty.");
   const restaurantIds = new Set<string>();
   let totalPaise = 0;
@@ -140,11 +144,12 @@ async function validateCartForUser(user: DbUser, lines: Array<{ dishId: string; 
     if (!Number.isInteger(line.quantity) || line.quantity < 1 || line.quantity > 50) throw new ServiceError("Cart quantity must be between 1 and 50.");
     const dish = dishById(line.dishId);
     if (!dish) throw new ServiceError(`Dish ${line.dishId} is no longer available.`, 409);
-    const restaurant = validateDishForUser(dish, user);
+    const excludeAllergens = normalizeExcludedAllergens([...(line.excludeAllergens ?? []), ...activeExclusions]);
+    const restaurant = validateDishForUser(dish, user, excludeAllergens);
     restaurantIds.add(restaurant.id);
     const pricePaise = rupeesToPaise(dish.price);
     totalPaise += pricePaise * line.quantity;
-    snapshot.push({ dishId: dish.id, quantity: line.quantity, pricePaise });
+    snapshot.push({ dishId: dish.id, quantity: line.quantity, pricePaise, excludeAllergens });
   }
   if (restaurantIds.size !== 1) throw new ServiceError("A cart can contain items from only one restaurant.");
   snapshot.sort((a, b) => a.dishId.localeCompare(b.dishId));
@@ -167,12 +172,12 @@ async function createOrderForUser(user: DbUser, args: { confirmationId: string; 
     if (confirmation.used_at || new Date(confirmation.expires_at).getTime() <= Date.now()) throw new ServiceError("Confirmation ID is expired or has already been used.");
 
     const cartResult = await client.query(
-      `SELECT ci.dish_id,ci.quantity,d.price_paise,d.restaurant_id,r.is_open
+      `SELECT ci.dish_id,ci.quantity,ci.excluded_allergens,d.price_paise,d.restaurant_id,r.is_open
        FROM cart_items ci JOIN dishes d ON d.id=ci.dish_id JOIN restaurants r ON r.id=d.restaurant_id
        WHERE ci.user_id=$1 ORDER BY ci.dish_id FOR UPDATE OF ci,d,r`, [user.id]
     );
     if (!cartResult.rowCount) throw new ServiceError("Your cart is empty.");
-    const lines = cartResult.rows.map((row) => ({ dishId: row.dish_id as string, quantity: Number(row.quantity) }));
+    const lines = cartResult.rows.map((row) => ({ dishId: row.dish_id as string, quantity: Number(row.quantity), excludeAllergens: Array.isArray(row.excluded_allergens) ? row.excluded_allergens as string[] : [] }));
     const validation = await validateCartForUser(user, lines);
     for (const row of cartResult.rows) {
       const catalogDish = dishById(row.dish_id);
@@ -216,8 +221,8 @@ async function createOrderForUser(user: DbUser, args: { confirmationId: string; 
     for (const line of lines) {
       const dish = dishById(line.dishId)!;
       await client.query(
-        "INSERT INTO order_items(order_id,dish_id,quantity,price_paise) VALUES($1,$2,$3,$4)",
-        [orderId, line.dishId, line.quantity, rupeesToPaise(dish.price)]
+        "INSERT INTO order_items(order_id,dish_id,quantity,price_paise,excluded_allergens) VALUES($1,$2,$3,$4,$5::jsonb)",
+        [orderId, line.dishId, line.quantity, rupeesToPaise(dish.price), JSON.stringify(normalizeExcludedAllergens(line.excludeAllergens ?? []))]
       );
     }
     await client.query(
@@ -302,7 +307,8 @@ app.put("/api/profile", authenticate, async (req: AuthRequest, res, next) => {
     const cartLines = await getCartItems(pool, user.id);
     for (const line of cartLines) {
       const dish = dishById(line.dishId);
-      if (!dish || !dishAllowed(dish, parsed.data)) await setCartQuantity(pool, user.id, line.dishId, 0);
+      const effectiveProfile = { ...parsed.data, allergens: normalizeExcludedAllergens([...(parsed.data.allergens ?? []), ...(line.excludeAllergens ?? [])]) };
+      if (!dish || !dishAllowed(dish, effectiveProfile)) await setCartQuantity(pool, user.id, line.dishId, 0);
     }
     res.json({ profile, removedUnsafeCartItems: cartLines.filter((line) => { const dish = dishById(line.dishId); return !dish || !dishAllowed(dish, parsed.data); }).length });
   } catch (error) { next(error); }
@@ -351,17 +357,19 @@ app.get("/api/cart", authenticate, async (req: AuthRequest, res, next) => {
 app.post("/api/cart/items", authenticate, async (req: AuthRequest, res, next) => {
   try {
     const user = currentUser(req);
-    const parsed = z.object({ dishId: z.string(), quantity: z.number().int().min(1).max(50).default(1), operationId: z.string().min(8).optional() }).safeParse(req.body);
+    const parsed = z.object({ dishId: z.string(), quantity: z.number().int().min(1).max(50).default(1), operationId: z.string().min(8).optional(), excludeAllergens: z.array(z.string()).optional() }).safeParse(req.body);
     if (!parsed.success) { res.status(400).json({ error: "dishId, quantity from 1 to 50, and a valid operationId are required" }); return; }
     const operationId = req.get("Idempotency-Key") || parsed.data.operationId;
     if (!operationId) throw new ServiceError("An Idempotency-Key header or operationId is required for cart additions.");
     const dish = dishById(parsed.data.dishId);
     if (!dish) throw new ServiceError("Dish not found.", 404);
-    validateDishForUser(dish, user);
+    const priorExclusions = await loadSearchExclusions(pool, user.id);
+    const excludeAllergens = normalizeExcludedAllergens([...priorExclusions, ...(parsed.data.excludeAllergens ?? [])]);
+    validateDishForUser(dish, user, excludeAllergens);
     const existing = await getCartItems(pool, user.id);
     const restaurantIds = new Set(existing.map((line) => dishById(line.dishId)?.restaurant_id).filter(Boolean));
     if (restaurantIds.size && !restaurantIds.has(dish.restaurant_id)) throw new ServiceError("A cart can contain items from only one restaurant.");
-    await addCartItem(pool, user.id, dish.id, parsed.data.quantity, operationId);
+    await addCartItem(pool, user.id, dish.id, parsed.data.quantity, operationId, excludeAllergens);
     res.json(await readCartForUser(user));
   } catch (error) { next(error); }
 });
@@ -374,8 +382,9 @@ app.patch("/api/cart/items/:dishId", authenticate, async (req: AuthRequest, res,
     const dish = dishById(String(req.params.dishId));
     if (quantity > 0 && !dish) throw new ServiceError("Dish not found.", 404);
     if (dish && quantity > 0) {
-      validateDishForUser(dish, user);
       const lines = await getCartItems(pool, user.id);
+      const currentLine = lines.find((line) => line.dishId === dish.id);
+      validateDishForUser(dish, user, currentLine?.excludeAllergens ?? []);
       const activeRestaurants = new Set(lines.filter((line) => line.dishId !== dish.id).map((line) => dishById(line.dishId)?.restaurant_id).filter(Boolean));
       if (activeRestaurants.size && !activeRestaurants.has(dish.restaurant_id)) throw new ServiceError("A cart can contain items from only one restaurant.");
     }
@@ -444,50 +453,29 @@ function dishHasProfileAllergen(dish: Dish, profile: Profile) {
   return (dish.allergens ?? []).some((allergen) => allergens.has(normalizeAllergen(allergen)));
 }
 
-function dishNameMatches(dish: Dish, query: string) {
-  const normalizedQuery = query.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-  const normalizedName = dish.name.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-  if (!normalizedQuery) return false;
-  if (normalizedName.includes(normalizedQuery)) return true;
-  const terms = normalizedQuery.split(/\s+/).filter((term) => term && !["dish", "item"].includes(term));
-  const vegTerms = terms.filter((term) => ["veg", "vegetarian"].includes(term));
-  const remainingTerms = terms.filter((term) => !["veg", "vegetarian"].includes(term));
-  if (vegTerms.length && dish.veg_type !== "veg") return false;
-  return remainingTerms.every((term) => normalizedName.includes(term)) || terms.every((term) => normalizedName.includes(term));
-}
-
-function searchDishes(profile: Profile, args: { dishQuery: string; city?: string; veg?: boolean; maxPrice?: number; minRating?: number; maxEta?: number; limit?: number }) {
+function searchDishes(profile: Profile, args: DishSearchArgs) {
   const city = args.city ?? profile.city;
   if (!supportedCitySet.has(city)) return { error: `UNSUPPORTED_CITY: Twiggy's current catalogue does not serve ${city}. Please choose a supported city: ${supportedCities.join(", ")}.`, results: [] };
   const catalogueCities = new Set(restaurants.map((restaurant) => restaurant.city));
   if (!catalogueCities.has(city)) return { error: `UNSUPPORTED_CITY: Twiggy's current catalogue does not serve ${city}. Please choose a supported city: ${supportedCities.join(", ")}.`, results: [] };
-  const effectiveMaxPrice = args.maxPrice ?? profile.budget;
-  const matchingByName = dishes.filter((dish) => {
-    const restaurant = restaurantById(dish.restaurant_id);
-    return restaurant?.city.toLowerCase() === city.toLowerCase() && restaurant.is_open && dishNameMatches(dish, args.dishQuery);
-  });
-  if (!matchingByName.length) return { error: `NO_MATCHING_DISH: No open restaurants in ${city} currently match "${args.dishQuery}".`, results: [] };
-  const results = dishes.flatMap((dish) => {
-    const restaurant = restaurantById(dish.restaurant_id);
-    if (!restaurant || restaurant.city.toLowerCase() !== city.toLowerCase() || !restaurant.is_open) return [];
-    if (!dishNameMatches(dish, args.dishQuery)) return [];
-    if (args.veg && dish.veg_type !== "veg") return [];
-    if (effectiveMaxPrice != null && dish.price > effectiveMaxPrice) return [];
-    if (args.minRating != null && dish.rating < args.minRating) return [];
-    if (!dishAllowed(dish, profile)) return [];
-    const eta = estimateRestaurantEta(restaurant, profile, [dish]).etaMinutes;
-    if (args.maxEta != null && eta > args.maxEta) return [];
-    return [{ ...safeDish(dish, profile), restaurant: safeRestaurant(restaurant), etaMinutes: eta, distanceKm: estimateRestaurantEta(restaurant, profile, [dish]).distanceKm }];
-  }).sort((a, b) => b.rating - a.rating).slice(0, Math.min(Math.max(args.limit ?? 8, 1), 10));
-  if (!results.length) return { error: `NO_SUITABLE_DISH: Open matches for "${args.dishQuery}" exist in ${city}, but none satisfy the user's diet, allergens, budget or other restrictions.`, results: [] };
+  const matches = searchCatalogueDishes(profile, { ...args, city }, restaurants, dishes, cityPoints);
+  const effectiveProfile = { ...profile, allergens: normalizeExcludedAllergens([...(profile.allergens ?? []), ...(args.excludeAllergens ?? [])]) };
+  const results = matches.map((match) => ({
+    ...safeDish(match.dish, effectiveProfile), restaurant: safeRestaurant(match.restaurant),
+    etaMinutes: match.etaMinutes, distanceKm: match.distanceKm, excludeAllergens: match.excludeAllergens
+  }));
+  if (!results.length) {
+    const requested = args.dishQuery?.trim() ? ` matching the dish name "${args.dishQuery}" and` : "";
+    return { error: `NO_SUITABLE_DISH: No open catalogue dishes in ${city}${requested} satisfying all requested metadata and profile restrictions.`, results: [] };
+  }
   return { results };
 }
 
-function searchRestaurants(profile: Profile, args: { city?: string; cuisine?: string; restaurantQuery?: string; veg?: boolean; dishQuery?: string; maxPrice?: number; minRating?: number; maxEta?: number; minSpice?: number; limit?: number }) {
+function searchRestaurants(profile: Profile, args: { city?: string; cuisine?: string; restaurantQuery?: string; veg?: boolean; dishQuery?: string; maxPrice?: number; minRating?: number; maxEta?: number; minSpice?: number; excludeAllergens?: string[]; limit?: number }) {
   const city = args.city ?? profile.city;
   if (!supportedCitySet.has(city)) return { error: `UNSUPPORTED_CITY: Twiggy's current catalogue does not serve ${city}. Please choose a supported city: ${supportedCities.join(", ")}.`, results: [] };
   if (args.dishQuery) {
-    const dishResults = searchDishes(profile, { dishQuery: args.dishQuery, city, veg: args.veg, maxPrice: args.maxPrice, minRating: args.minRating, maxEta: args.maxEta, limit: args.limit });
+    const dishResults = searchDishes(profile, { dishQuery: args.dishQuery, city, veg: args.veg, maxPrice: args.maxPrice, minRating: args.minRating, maxEta: args.maxEta, minSpice: args.minSpice, excludeAllergens: args.excludeAllergens, limit: args.limit });
     if ("error" in dishResults && dishResults.error) return dishResults;
     const grouped = new Map<string, any>();
     for (const dish of dishResults.results) {
@@ -509,7 +497,8 @@ function searchRestaurants(profile: Profile, args: { city?: string; cuisine?: st
     if (!restaurant.is_open) return false;
     if (args.cuisine && !restaurant.cuisine.toLowerCase().includes(args.cuisine.toLowerCase())) return false;
     if (args.minRating != null && restaurant.rating < args.minRating) return false;
-    const eligible = dishes.filter((dish) => dish.restaurant_id === restaurant.id && dishAllowed(dish, profile) && (effectiveMaxPrice == null || dish.price <= effectiveMaxPrice));
+    const allowedProfile = { ...profile, allergens: normalizeExcludedAllergens([...(profile.allergens ?? []), ...(args.excludeAllergens ?? [])]) };
+    const eligible = dishes.filter((dish) => dish.restaurant_id === restaurant.id && dishAllowed(dish, allowedProfile) && (effectiveMaxPrice == null || dish.price <= effectiveMaxPrice) && (args.minSpice == null || dish.spice_level >= args.minSpice));
     if (args.veg && !eligible.some((dish) => dish.veg_type === "veg")) return false;
     if (args.minSpice != null && !eligible.some((dish) => dish.spice_level >= args.minSpice!)) return false;
     if (!eligible.length) return false;
@@ -517,7 +506,8 @@ function searchRestaurants(profile: Profile, args: { city?: string; cuisine?: st
     if (args.maxEta != null && eta.etaMinutes > args.maxEta) return false;
     return true;
   }).slice(0, Math.min(Math.max(args.limit ?? 6, 1), 10)).map((restaurant) => {
-    const eligible = dishes.filter((dish) => dish.restaurant_id === restaurant.id && dishAllowed(dish, profile) && (effectiveMaxPrice == null || dish.price <= effectiveMaxPrice));
+    const allowedProfile = { ...profile, allergens: normalizeExcludedAllergens([...(profile.allergens ?? []), ...(args.excludeAllergens ?? [])]) };
+    const eligible = dishes.filter((dish) => dish.restaurant_id === restaurant.id && dishAllowed(dish, allowedProfile) && (effectiveMaxPrice == null || dish.price <= effectiveMaxPrice) && (args.minSpice == null || dish.spice_level >= args.minSpice));
     const eta = estimateRestaurantEta(restaurant, profile, eligible);
     return { ...safeRestaurant(restaurant), ...eta, minimumPrice: Math.min(...eligible.map((dish) => dish.price)), availableDishCount: eligible.length };
   });
@@ -536,7 +526,7 @@ const dishOutputSchema = z.object({
   reason: z.string().optional()
 });
 const cartItemOutputSchema = z.object({
-  dishId: z.string(), quantity: z.number(), dish: dishOutputSchema, lineTotal: z.number()
+  dishId: z.string(), quantity: z.number(), dish: dishOutputSchema, excludeAllergens: z.array(z.string()), lineTotal: z.number()
 });
 const cartOutputSchema = z.object({
   userId: z.string(), items: z.array(cartItemOutputSchema), total: z.number(),
@@ -546,42 +536,54 @@ const orderOutputSchema = z.object({
   id: z.string(), userId: z.string(), restaurantId: z.string(), restaurantName: z.string(), total: z.number(),
   status: z.enum(["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"]),
   createdAt: z.string(), nextTransitionAt: z.string().nullable(), estimatedDeliveryAt: z.string().nullable(),
-  items: z.array(z.object({ dishId: z.string(), name: z.string(), quantity: z.number(), unitPrice: z.number() }))
+  items: z.array(z.object({ dishId: z.string(), name: z.string(), quantity: z.number(), unitPrice: z.number(), excludeAllergens: z.array(z.string()) }))
 });
 
 function createMcpServer(user: DbUser) {
   const server = new McpServer({ name: "Twiggy Genie", version: "1.0.0" });
   server.registerTool("search_restaurants", {
-    description: "Search open restaurants or matching dish names in the user's city. dishQuery searches the catalogue; descriptions are excluded.",
-    inputSchema: { city: z.string().optional(), cuisine: z.string().optional(), restaurantQuery: z.string().optional(), veg: z.boolean().optional(), dishQuery: z.string().optional(), maxPrice: z.number().positive().optional(), minRating: z.number().min(0).max(5).optional(), maxEta: z.number().int().positive().optional(), minSpice: z.number().int().min(1).max(5).optional(), limit: z.number().int().min(1).max(10).optional() },
+    description: "Search open restaurants or catalogue dishes. spice_level is numeric from 0 to 5; spicy means minSpice=4 and very spicy means minSpice=5. Use minSpice for descriptive heat preferences, not dishQuery. dishQuery is only for an actual dish name. Pass request-specific allergen exclusions and repeat them on add_to_cart.",
+    inputSchema: { city: z.string().optional(), cuisine: z.string().optional(), restaurantQuery: z.string().optional(), veg: z.boolean().optional(), dishQuery: z.string().optional(), maxPrice: z.number().positive().optional(), minRating: z.number().min(0).max(5).optional(), maxEta: z.number().int().positive().optional(), minSpice: z.number().int().min(0).max(5).optional(), excludeAllergens: z.array(z.string()).optional(), limit: z.number().int().min(1).max(10).optional() },
     outputSchema: { results: z.array(z.any()), error: z.string().optional() }
-  }, async (args) => mcpText(searchRestaurants(user.profile, args)));
+  }, async (args) => {
+    const exclusions = normalizeExcludedAllergens(args.excludeAllergens ?? []);
+    await saveSearchExclusions(pool, user.id, exclusions);
+    const result = searchRestaurants(user.profile, { ...args, excludeAllergens: exclusions });
+    return mcpText(result);
+  });
 
   server.registerTool("search_dishes", {
-    description: "Search actual dish names in the complete catalogue and apply the authenticated diet, allergens, city, open-restaurant and price constraints.",
-    inputSchema: { dishQuery: z.string().min(1), city: z.string().optional(), veg: z.boolean().optional(), maxPrice: z.number().positive().optional(), minRating: z.number().min(0).max(5).optional(), maxEta: z.number().int().positive().optional(), limit: z.number().int().min(1).max(10).optional() },
+    description: "Search the complete eligible catalogue. spice_level is numeric 0–5: spicy/hot means minSpice=4, very spicy/extra hot means minSpice=5, moderately spicy means minSpice=3. Use minSpice for descriptive attributes; omit dishQuery unless the user named a dish. Results enforce profile diet/allergens and excludeAllergens.",
+    inputSchema: { dishQuery: z.string().min(1).optional(), city: z.string().optional(), veg: z.boolean().optional(), maxPrice: z.number().positive().optional(), minRating: z.number().min(0).max(5).optional(), maxEta: z.number().int().positive().optional(), minSpice: z.number().int().min(0).max(5).optional(), excludeAllergens: z.array(z.string()).optional(), limit: z.number().int().min(1).max(10).optional() },
     outputSchema: { results: z.array(z.any()), error: z.string().optional() }
-  }, async (args) => mcpText(searchDishes(user.profile, args)));
+  }, async (args) => {
+    const exclusions = normalizeExcludedAllergens(args.excludeAllergens ?? []);
+    await saveSearchExclusions(pool, user.id, exclusions);
+    return mcpText(searchDishes(user.profile, { ...args, excludeAllergens: exclusions }));
+  });
 
   server.registerTool("get_menu", {
-    description: "Get a concise paginated menu for a restaurant, optionally filtered by dish name. Results classify suitable, dietary-incompatible, allergen-incompatible and unavailable dishes.",
-    inputSchema: { restaurantId: z.string(), dishQuery: z.string().optional(), offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(20).default(10) },
+    description: "Get a concise paginated menu for a restaurant. dishQuery is only an actual dish name; spice and other descriptive preferences are metadata filters. Pass excludeAllergens to retain request-specific exclusions through selection and cart changes.",
+    inputSchema: { restaurantId: z.string(), dishQuery: z.string().optional(), excludeAllergens: z.array(z.string()).optional(), offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(20).default(10) },
     outputSchema: { restaurant: restaurantOutputSchema.nullable(), dishes: z.array(dishOutputSchema), offset: z.number(), limit: z.number(), total: z.number(), hasMore: z.boolean(), error: z.string().optional() }
-  }, async ({ restaurantId, dishQuery, offset = 0, limit = 10 }) => {
+  }, async ({ restaurantId, dishQuery, excludeAllergens = [], offset = 0, limit = 10 }) => {
     const restaurant = restaurantById(restaurantId);
     if (!restaurant) return mcpText({ restaurant: null, dishes: [], offset, limit, total: 0, hasMore: false, error: "Restaurant not found" });
+    const storedExclusions = await loadSearchExclusions(pool, user.id);
+    const requestedExclusions = normalizeExcludedAllergens([...storedExclusions, ...excludeAllergens]);
+    const effectiveProfile = { ...user.profile, allergens: normalizeExcludedAllergens([...(user.profile.allergens ?? []), ...requestedExclusions]) };
     let menu = dishes.filter((dish) => dish.restaurant_id === restaurantId);
     if (dishQuery) menu = menu.filter((dish) => dishNameMatches(dish, dishQuery));
     const total = menu.length;
     const page = menu.slice(offset, offset + limit).map((dish) => {
-      const base = safeDish(dish, user.profile) as any;
+      const base = safeDish(dish, effectiveProfile) as any;
       if (!restaurant.is_open || restaurant.city !== user.profile.city) {
         base.availability = "unavailable";
         base.reason = !restaurant.is_open ? "Restaurant is closed" : "Restaurant is outside the authenticated user's city";
-      } else if (dishHasProfileAllergen(dish, user.profile)) {
+      } else if (dishHasProfileAllergen(dish, effectiveProfile)) {
         base.availability = "allergen_incompatible";
-        base.reason = "Conflicts with an authenticated allergen";
-      } else if (!dishAllowed(dish, user.profile)) {
+        base.reason = "Conflicts with a saved or request-specific allergen exclusion";
+      } else if (!dishAllowed(dish, effectiveProfile)) {
         base.availability = "dietary_incompatible";
         base.reason = "Conflicts with the authenticated diet";
       } else {
@@ -593,18 +595,20 @@ function createMcpServer(user: DbUser) {
   });
 
   server.registerTool("add_to_cart", {
-    description: "Add a dish to the authenticated user's cart. Backend enforces dietary, allergen, open-restaurant and single-restaurant cart rules.",
-    inputSchema: { dishId: z.string(), quantity: z.number().int().min(1).max(50).default(1), operationId: z.string().min(8) },
+    description: "Add a dish to the authenticated user's cart. Repeat any request-specific excludeAllergens used to find the dish. Exclusions are persisted on the cart line and enforced again at preview and placement, along with saved profile restrictions.",
+    inputSchema: { dishId: z.string(), quantity: z.number().int().min(1).max(50).default(1), operationId: z.string().min(8), excludeAllergens: z.array(z.string()).optional() },
     outputSchema: { ok: z.boolean(), cart: cartOutputSchema, error: z.string().optional() }
-  }, async ({ dishId, quantity, operationId }) => {
+  }, async ({ dishId, quantity, operationId, excludeAllergens = [] }) => {
     try {
       const dish = dishById(dishId);
       if (!dish) throw new ServiceError("Dish not found", 404);
-      validateDishForUser(dish, user);
+      const previousExclusions = await loadSearchExclusions(pool, user.id);
+      const normalizedExclusions = normalizeExcludedAllergens([...previousExclusions, ...excludeAllergens]);
+      validateDishForUser(dish, user, normalizedExclusions);
       const lines = await getCartItems(pool, user.id);
       const existingRestaurantIds = new Set(lines.map((line) => dishById(line.dishId)?.restaurant_id).filter(Boolean));
       if (existingRestaurantIds.size && !existingRestaurantIds.has(dish.restaurant_id)) throw new ServiceError("A cart can contain dishes from only one restaurant.");
-      await addCartItem(pool, user.id, dishId, quantity, operationId);
+      await addCartItem(pool, user.id, dishId, quantity, operationId, normalizedExclusions);
       return mcpText({ ok: true, cart: await readCartForUser(user) });
     } catch (error: any) { return mcpText({ ok: false, error: error.message ?? "Could not add dish", cart: await readCartForUser(user) }); }
   });
@@ -662,8 +666,9 @@ function createMcpServer(user: DbUser) {
       const dish = dishById(dishId);
       if (!dish) return mcpText({ error: "Dish not found" });
       try {
-        validateDishForUser(dish, user);
         const lines = await getCartItems(pool, user.id);
+        const currentLine = lines.find((line) => line.dishId === dish.id);
+        validateDishForUser(dish, user, currentLine?.excludeAllergens ?? []);
         const activeRestaurants = new Set(lines.filter((line) => line.dishId !== dish.id).map((line) => dishById(line.dishId)?.restaurant_id).filter(Boolean));
         if (activeRestaurants.size && !activeRestaurants.has(dish.restaurant_id)) return mcpText({ error: "A cart can contain items from only one restaurant." });
       } catch (error: any) { return mcpText({ error: error.message }); }
@@ -818,7 +823,7 @@ async function providerCompletionRequest(messages: ProviderMessage[], tools: any
 async function runAgent(user: DbUser, message: string, requestId: string, emit?: (event: string, data: unknown) => void, streamProvider = false) {
   const conversation = await loadConversation(pool, user.id);
   const conversationState = (conversation.state ?? {}) as Record<string, unknown>;
-  const system = `Twiggy Genie. MCP catalogue facts are authoritative: never invent restaurant/dish names, prices, ratings, availability or ETA. Supported cities: ${supportedCities.join(", ")}. Profile: ${JSON.stringify(user.profile)}. Use at most one discovery call, then present concise structured options; ask before cart mutation. Never claim a dish exists unless returned by MCP. report 429 as provider rate limit, not catalogue absence.`;
+  const system = `Twiggy Genie. MCP catalogue facts are authoritative: never invent restaurant/dish names, prices, ratings, availability or ETA. Supported cities: ${supportedCities.join(", ")}. Profile: ${JSON.stringify(user.profile)}. Use at most one discovery call, then present concise structured options; ask before cart mutation. Never claim a dish exists unless returned by MCP. Report 429 as provider rate limit, not catalogue absence. Translate descriptive food preferences into metadata filters: spicy or hot => minSpice:4; very spicy or extra hot => minSpice:5; moderately spicy => minSpice:3; vegetarian => veg:true; under ₹X => maxPrice:X; within N minutes => maxEta:N; no peanuts => excludeAllergens:["peanut"]. Spice level is numeric 0 to 5. Do not put descriptive attributes such as spicy, hot or vegetarian into dishQuery; omit dishQuery unless an actual dish name was requested. Preserve every filter exactly and never relax price, ETA, diet or allergen restrictions. Explain ETA is an estimate, not a live guarantee.`;
   // Persist only conversational turns, not provider tool-call envelopes or tool results.
   // This keeps later requests compact and avoids orphaned `tool` messages when history
   // is truncated at a provider token boundary.
@@ -852,7 +857,7 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
       const result = await mcpClient.callTool({ name, arguments: toolArgs });
       return (result as any).structuredContent ?? result;
     };
-    const state = conversationState as { candidates?: any[]; activeRestaurant?: string; selectedCandidate?: any; extraApprovalRequested?: boolean; pendingDishAdd?: { dishQuery: string; quantity: number; price?: number }; restaurantCandidates?: any[] };
+    const state = conversationState as { candidates?: any[]; activeRestaurant?: string; selectedCandidate?: any; extraApprovalRequested?: boolean; activeExcludeAllergens?: string[]; pendingDishAdd?: { dishQuery: string; quantity: number; price?: number; excludeAllergens?: string[] }; restaurantCandidates?: any[] };
     const candidates = Array.isArray(state.candidates) ? state.candidates : [];
     let nextConversationState: Record<string, unknown> = { ...state };
     const persistTurn = async (reply: string, nextState: Record<string, unknown>, trace: any[] = []) => {
@@ -896,10 +901,28 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
     }
     if (affirmative && state.pendingDishAdd) return persistTurn(`I haven't added ${state.pendingDishAdd.dishQuery} yet. Choose one of the displayed catalogue options first.`, state);
 
+    const structuredFoodSearch = parseStructuredFoodSearch(message, user.profile.city, state.activeExcludeAllergens ?? []);
+    if (structuredFoodSearch && !/\b(?:menu|restaurant)\b/i.test(message)) {
+      const args = structuredFoodSearch;
+      const result = await callMcp("search_dishes", args);
+      const options = (result.results ?? []).map((match: any) => ({
+        restaurantId: match.restaurant.id, restaurantName: match.restaurant.name, dishId: match.id, dishName: match.name,
+        price: match.price, city: match.restaurant.city, vegType: match.veg_type, allergens: match.allergens,
+        spiceLevel: match.spice_level, rating: match.rating, deliveryEtaMinutes: match.etaMinutes,
+        excludeAllergens: match.excludeAllergens ?? args.excludeAllergens ?? []
+      }));
+      const reply = options.length
+        ? `Matching catalogue dishes (ETA is an estimate, not guaranteed live delivery):\n${options.map((option: any) => `- ${option.dishName} — ${option.restaurantName}, ₹${option.price}, spice ${option.spiceLevel}/5, estimated ${option.deliveryEtaMinutes} min`).join("\n")}\nChoose a dish to add it.`
+        : `No open catalogue dishes satisfy all requested filters and your saved profile restrictions in ${user.profile.city}. I kept your price, ETA, diet, spice and allergen restrictions unchanged.`;
+      const activeExcludeAllergens = args.excludeAllergens ?? [];
+      const nextState = { ...state, candidates: options, selectedCandidate: null, pendingDishAdd: null, activeExcludeAllergens };
+      return persistTurn(reply, nextState, [{ name: "search_dishes", args, status: "completed" }]);
+    }
+
     const cuisineMatch = message.match(/\b(north\s+indian|south\s+indian|chinese|italian|mexican|thai|continental)\b/i)?.[1];
     const broadRestaurantBrowse = /\b(?:what|which|show|list|find)\b.*\brestaurants?\b.*\b(?:options?|choices?|available)\b/i.test(message);
     if (cuisineMatch || broadRestaurantBrowse) {
-      const args = { city: user.profile.city, ...(cuisineMatch ? { cuisine: cuisineMatch } : {}), limit: cuisineMatch ? 6 : 5 };
+      const args = { city: user.profile.city, ...(cuisineMatch ? { cuisine: cuisineMatch } : {}), excludeAllergens: state.activeExcludeAllergens ?? [], limit: cuisineMatch ? 6 : 5 };
       const search = await callMcp("search_restaurants", args);
       const availableRestaurants = search.results ?? [];
       if (!availableRestaurants.length) return persistTurn(cuisineMatch
@@ -912,7 +935,7 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
       const options: any[] = [];
       const restaurantsForMenu = availableRestaurants.slice(0, 4);
       for (const restaurant of restaurantsForMenu) {
-        const menu = await callMcp("get_menu", { restaurantId: restaurant.id, offset: 0, limit: 20 });
+        const menu = await callMcp("get_menu", { restaurantId: restaurant.id, excludeAllergens: state.activeExcludeAllergens ?? [], offset: 0, limit: 20 });
         const suitable = (menu.dishes ?? []).filter((dish: any) => dish.availability === "suitable");
         const alternatives = /\b(?:not\s+only|more\s+than|other\s+than)\b/i.test(message)
           ? suitable.filter((dish: any) => !/pav\s+bhaji/i.test(dish.name))
@@ -920,7 +943,7 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
         for (const dish of alternatives.slice(0, 3)) options.push({
           restaurantId: restaurant.id, restaurantName: restaurant.name, dishId: dish.id, dishName: dish.name,
           price: dish.price, city: restaurant.city, vegType: dish.veg_type, allergens: dish.allergens,
-          rating: dish.rating, deliveryEtaMinutes: dish.etaMinutes ?? restaurant.etaMinutes
+          rating: dish.rating, deliveryEtaMinutes: dish.etaMinutes ?? restaurant.etaMinutes, excludeAllergens: state.activeExcludeAllergens ?? []
         });
       }
       const reply = options.length
@@ -967,7 +990,7 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
       const quantityMatch = message.match(/\b(two|three|four|five|\d+)\b/i);
       const quantityWords: Record<string, number> = { two: 2, three: 3, four: 4, five: 5 };
       const quantity = quantityMatch ? (quantityWords[quantityMatch[1].toLowerCase()] ?? Number(quantityMatch[1])) : 1;
-      const args = { dishId: selectedCandidate.dishId, quantity };
+      const args = { dishId: selectedCandidate.dishId, quantity, excludeAllergens: selectedCandidate.excludeAllergens ?? state.activeExcludeAllergens ?? [] };
       const output = await callMcp("add_to_cart", args);
       if (!output?.ok) return persistTurn(`I couldn't add ${selectedCandidate.dishName}: ${output?.error || "the cart rejected it"}`, state, [{ name: "add_to_cart", args, status: "failed" }]);
       return persistTurn(`Added ${quantity} × ${selectedCandidate.dishName} from ${selectedCandidate.restaurantName} to your cart.`, { ...state, candidates: [], selectedCandidate: null, activeRestaurant: selectedCandidate.restaurantName }, [{ name: "add_to_cart", args, status: "completed" }]);
@@ -979,7 +1002,8 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
       const dishQuery = explicitDishAdd[2].replace(/\s+(?:at|for)\s+.*$/i, "").trim();
       const priceMatch = message.match(/\b([\d,]{2,})\b\s*[.!]?\s*$/i);
       const price = priceMatch ? Number(priceMatch[1].replace(/,/g, "")) : undefined;
-      const found = await callMcp("search_dishes", { dishQuery, ...(price ? { maxPrice: price } : {}), limit: 10 });
+      const searchArgs = { dishQuery, ...(price ? { maxPrice: price } : {}), excludeAllergens: state.activeExcludeAllergens ?? [], limit: 10 };
+      const found = await callMcp("search_dishes", searchArgs);
       let matches = (found.results ?? []).filter((dish: any) => dish.name?.toLowerCase() === dishQuery.toLowerCase() && (price === undefined || dish.price === price));
       const cart = await callMcp("view_cart");
       const cartRestaurantId = cart.cart?.restaurant?.id;
@@ -988,14 +1012,14 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
       if (preferredRestaurantId && matches.some((dish: any) => dish.restaurant?.id === preferredRestaurantId)) matches = matches.filter((dish: any) => dish.restaurant?.id === preferredRestaurantId);
       if (matches.length === 1) {
         const dish = matches[0];
-        const args = { dishId: dish.id, quantity };
+        const args = { dishId: dish.id, quantity, excludeAllergens: dish.excludeAllergens ?? searchArgs.excludeAllergens };
         const added = await callMcp("add_to_cart", args);
         if (!added?.ok) return persistTurn(`I couldn't add ${dish.name}: ${added?.error || "the cart rejected it"}`, state, [{ name: "search_dishes", args: { dishQuery, maxPrice: price }, status: "completed" }, { name: "add_to_cart", args, status: "failed" }]);
         return persistTurn(`Added ${quantity} × ${dish.name} from ${dish.restaurant.name} at ₹${dish.price} to your cart.`, { ...state, activeRestaurant: dish.restaurant.name, selectedCandidate: null, pendingDishAdd: null }, [{ name: "search_dishes", args: { dishQuery, maxPrice: price }, status: "completed" }, { name: "add_to_cart", args, status: "completed" }]);
       }
       if (matches.length > 1) {
-        const options = matches.slice(0, 8).map((dish: any) => ({ restaurantId: dish.restaurant.id, restaurantName: dish.restaurant.name, dishId: dish.id, dishName: dish.name, price: dish.price, rating: dish.rating, deliveryEtaMinutes: dish.etaMinutes }));
-        return persistTurn(`I found ${options.length} matching dishes. Choose the restaurant or an option number.`, { ...state, candidates: options, selectedCandidate: null, pendingDishAdd: { dishQuery, quantity, ...(price ? { price } : {}) } }, [{ name: "search_dishes", args: { dishQuery, maxPrice: price }, status: "completed" }]);
+        const options = matches.slice(0, 8).map((dish: any) => ({ restaurantId: dish.restaurant.id, restaurantName: dish.restaurant.name, dishId: dish.id, dishName: dish.name, price: dish.price, rating: dish.rating, deliveryEtaMinutes: dish.etaMinutes, excludeAllergens: dish.excludeAllergens ?? searchArgs.excludeAllergens }));
+        return persistTurn(`I found ${options.length} matching dishes. Choose the restaurant or an option number.`, { ...state, candidates: options, selectedCandidate: null, pendingDishAdd: { dishQuery, quantity, ...(price ? { price } : {}), excludeAllergens: searchArgs.excludeAllergens }, activeExcludeAllergens: searchArgs.excludeAllergens }, [{ name: "search_dishes", args: searchArgs, status: "completed" }]);
       }
       return persistTurn(`I couldn't find an exact ${dishQuery} match${price ? ` at ₹${price}` : ""} in the available catalogue.`, { ...state, pendingDishAdd: null }, [{ name: "search_dishes", args: { dishQuery, maxPrice: price }, status: "completed" }]);
     }
@@ -1004,13 +1028,13 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
       if (resolved.candidate) {
         const candidate = resolved.candidate;
         if (state.pendingDishAdd) {
-          const args = { dishId: candidate.dishId, quantity: state.pendingDishAdd.quantity };
+          const args = { dishId: candidate.dishId, quantity: state.pendingDishAdd.quantity, excludeAllergens: candidate.excludeAllergens ?? state.pendingDishAdd.excludeAllergens ?? [] };
           const output = await callMcp("add_to_cart", args);
           if (!output?.ok) return persistTurn(`I couldn't add ${candidate.dishName}: ${output?.error || "the cart rejected it"}`, state, [{ name: "add_to_cart", args, status: "failed" }]);
           return persistTurn(`Added ${args.quantity} × ${candidate.dishName} from ${candidate.restaurantName} at ₹${candidate.price}.`, { ...state, candidates: [], selectedCandidate: null, pendingDishAdd: null, activeRestaurant: candidate.restaurantName }, [{ name: "add_to_cart", args, status: "completed" }]);
         }
         if (explicitAdd) {
-          const args = { dishId: candidate.dishId, quantity: resolved.quantity };
+          const args = { dishId: candidate.dishId, quantity: resolved.quantity, excludeAllergens: candidate.excludeAllergens ?? state.activeExcludeAllergens ?? [] };
           const output = await callMcp("add_to_cart", args);
           if (!output?.ok) return persistTurn(`I couldn't add ${candidate.dishName}: ${output?.error || "the cart rejected it"}`, state, [{ name: "add_to_cart", args, status: "failed" }]);
           return persistTurn(`Added ${resolved.quantity} × ${candidate.dishName} from ${candidate.restaurantName} to your cart.`, { ...state, selectedCandidate: null, activeRestaurant: candidate.restaurantName }, [{ name: "add_to_cart", args, status: "completed" }]);
@@ -1026,10 +1050,10 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
       const exactRestaurants = state.restaurantCandidates.filter((restaurant: any) => message.toLowerCase().includes(restaurant.name.toLowerCase()));
       const selectedRestaurant = exactRestaurants.length === 1 ? exactRestaurants[0] : ordinal ? state.restaurantCandidates[ordinal - 1] : undefined;
       if (selectedRestaurant) {
-        const menu = await callMcp("get_menu", { restaurantId: selectedRestaurant.id, offset: 0, limit: 20 });
+        const menu = await callMcp("get_menu", { restaurantId: selectedRestaurant.id, excludeAllergens: state.activeExcludeAllergens ?? [], offset: 0, limit: 20 });
         const options = (menu.dishes ?? []).filter((dish: any) => dish.availability === "suitable").slice(0, 8).map((dish: any) => ({
           restaurantId: selectedRestaurant.id, restaurantName: selectedRestaurant.name, dishId: dish.id, dishName: dish.name, price: dish.price,
-          city: selectedRestaurant.city, vegType: dish.veg_type, allergens: dish.allergens, rating: dish.rating, deliveryEtaMinutes: dish.etaMinutes
+          city: selectedRestaurant.city, vegType: dish.veg_type, allergens: dish.allergens, rating: dish.rating, deliveryEtaMinutes: dish.etaMinutes, excludeAllergens: state.activeExcludeAllergens ?? []
         }));
         return persistTurn(`Here are actual menu options from ${selectedRestaurant.name}. Choose a dish and quantity.`, { ...state, restaurantCandidates: [], activeRestaurant: selectedRestaurant.name, candidates: options }, [{ name: "get_menu", args: { restaurantId: selectedRestaurant.id, offset: 0, limit: 20 }, status: "completed" }]);
       }
@@ -1038,7 +1062,8 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
     const restaurantRequest = message.match(/(?:options\s+from|menu\s+(?:for|from)|from)\s+(.+?)[?.!]?\s*$/i);
     if (restaurantRequest) {
       const restaurantQuery = restaurantRequest[1].replace(/\boptions\b|\bmenu\b|\bfor\b/gi, "").trim();
-      const search = await callMcp("search_restaurants", { city: user.profile.city, restaurantQuery, limit: 5 });
+      const searchArgs = { city: user.profile.city, restaurantQuery, excludeAllergens: state.activeExcludeAllergens ?? [], limit: 5 };
+      const search = await callMcp("search_restaurants", searchArgs);
       const restaurantResults = search.results ?? [];
       const exactRestaurant = restaurantResults.find((restaurant: any) => restaurant.name?.toLowerCase() === restaurantQuery.toLowerCase());
       if (!exactRestaurant && restaurantResults.length > 1) {
@@ -1050,11 +1075,12 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
         return persistTurn(`I cannot find "${restaurantQuery}" in the catalogue for ${user.profile.city}.`, state, [{ name: "search_restaurants", args: { city: user.profile.city, restaurantQuery, limit: 5 }, status: "completed" }]);
       }
       const dishRequest = message.match(/\b(?:want|looking\s+for|order|get)\s+(.+?)\s+from\s+/i)?.[1]?.trim();
-      const menu = await callMcp("get_menu", { restaurantId: found.id, ...(dishRequest ? { dishQuery: dishRequest } : {}), offset: 0, limit: 20 });
+      const menuArgs = { restaurantId: found.id, ...(dishRequest ? { dishQuery: dishRequest } : {}), excludeAllergens: state.activeExcludeAllergens ?? [], offset: 0, limit: 20 };
+      const menu = await callMcp("get_menu", menuArgs);
       const options = (menu.dishes ?? []).filter((dish: any) => dish.availability === "suitable").slice(0, 8).map((dish: any) => ({
         restaurantId: found.id, restaurantName: found.name, dishId: dish.id, dishName: dish.name, price: dish.price,
         city: found.city, dietSuitability: dish.allowed, vegType: dish.veg_type, allergens: dish.allergens, rating: dish.rating,
-        deliveryEtaMinutes: dish.etaMinutes ?? found.etaMinutes
+        deliveryEtaMinutes: dish.etaMinutes ?? found.etaMinutes, excludeAllergens: menuArgs.excludeAllergens
       }));
       const exactDish = dishRequest ? options.filter((option: any) => option.dishName.toLowerCase() === dishRequest.toLowerCase()) : [];
       const selected = exactDish.length === 1 ? exactDish[0] : null;
@@ -1062,8 +1088,8 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
         ? selected ? `I found ${selected.dishName} at ₹${selected.price} from ${found.name}. Tell me a quantity or say “add it”.` : `Here are actual menu options from ${found.name}. Choose a dish and quantity.`
         : `I found ${found.name}, but there are no menu dishes suitable for your profile.`;
       return persistTurn(reply, { ...state, activeRestaurant: found.name, candidates: options, selectedCandidate: selected }, [
-        { name: "search_restaurants", args: { city: user.profile.city, restaurantQuery, limit: 5 }, status: "completed" },
-        { name: "get_menu", args: { restaurantId: found.id, offset: 0, limit: 20 }, status: "completed" }
+        { name: "search_restaurants", args: searchArgs, status: "completed" },
+        { name: "get_menu", args: menuArgs, status: "completed" }
       ]);
     }
     const discovered = await mcpClient.listTools();
@@ -1156,10 +1182,12 @@ async function runAgent(user: DbUser, message: string, requestId: string, emit?:
               restaurantId: dish.restaurant?.id ?? dish.restaurant_id ?? restaurant?.id,
               restaurantName: dish.restaurant?.name ?? dish.restaurant_name ?? restaurant?.name ?? "",
               dishId: dish.id, dishName: dish.name, price: dish.price, rating: dish.rating,
-              vegType: dish.veg_type, allergens: dish.allergens, deliveryEtaMinutes: dish.etaMinutes ?? dish.delivery_eta_minutes
+              vegType: dish.veg_type, allergens: dish.allergens, deliveryEtaMinutes: dish.etaMinutes ?? dish.delivery_eta_minutes,
+              excludeAllergens: dish.excludeAllergens ?? args.excludeAllergens ?? []
             })).filter((dish: any) => dish.restaurantId && dish.restaurantName);
             if (options.length) nextConversationState = { ...nextConversationState, candidates: options.slice(0, 8), activeRestaurant: options[0].restaurantName };
             if (restaurants.length) nextConversationState = { ...nextConversationState, restaurantCandidates: restaurants.slice(0, 8) };
+            if (name === "search_dishes" || name === "search_restaurants" || name === "get_menu") nextConversationState = { ...nextConversationState, activeExcludeAllergens: normalizeExcludedAllergens(args.excludeAllergens ?? []) };
           }
           if (name === "view_cart" || name === "add_to_cart" || name === "update_cart_item" || name === "remove_from_cart") emit?.("cart_updated", { cart: (output as any)?.cart ?? output });
           if (name === "preview_order") emit?.("order_preview", output);

@@ -11,7 +11,7 @@ export type DbUser = {
   profile: Profile;
   token: string;
 };
-export type CartLine = { dishId: string; quantity: number };
+export type CartLine = { dishId: string; quantity: number; excludeAllergens: string[] };
 export type ChatMessage = { role: "user" | "assistant" | "tool"; content: string | null; tool_call_id?: string; tool_calls?: any[]; name?: string };
 
 export class IdempotencyConflictError extends Error {
@@ -133,19 +133,20 @@ export async function updateUserProfile(pool: Pool, userId: string, profile: Pro
 }
 
 export async function getCartItems(pool: Pool, userId: string): Promise<CartLine[]> {
-  const result = await pool.query("SELECT dish_id,quantity FROM cart_items WHERE user_id=$1 ORDER BY dish_id", [userId]);
-  return result.rows.map((row) => ({ dishId: row.dish_id, quantity: Number(row.quantity) }));
+  const result = await pool.query("SELECT dish_id,quantity,excluded_allergens FROM cart_items WHERE user_id=$1 ORDER BY dish_id", [userId]);
+  return result.rows.map((row) => ({ dishId: row.dish_id, quantity: Number(row.quantity), excludeAllergens: Array.isArray(row.excluded_allergens) ? row.excluded_allergens : [] }));
 }
 
 async function invalidateConfirmations(client: PoolClient, userId: string) {
   await client.query("UPDATE order_confirmations SET used_at=now() WHERE user_id=$1 AND used_at IS NULL", [userId]);
 }
 
-export async function addCartItem(pool: Pool, userId: string, dishId: string, quantity: number, operationId: string) {
+export async function addCartItem(pool: Pool, userId: string, dishId: string, quantity: number, operationId: string, excludeAllergens: string[] = []) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const requestHash = createHash("sha256").update(JSON.stringify({ dishId, quantity })).digest("hex");
+    const normalizedExclusions = [...new Set(excludeAllergens)].sort();
+    const requestHash = createHash("sha256").update(JSON.stringify({ dishId, quantity, excludeAllergens: normalizedExclusions })).digest("hex");
     const operation = await client.query(
       `INSERT INTO cart_operations(user_id,operation_id,request_hash) VALUES($1,$2,$3)
        ON CONFLICT(user_id,operation_id) DO NOTHING RETURNING operation_id`, [userId, operationId, requestHash]
@@ -158,9 +159,10 @@ export async function addCartItem(pool: Pool, userId: string, dishId: string, qu
     }
     await client.query("INSERT INTO carts(user_id) VALUES($1) ON CONFLICT(user_id) DO NOTHING", [userId]);
     await client.query(
-      `INSERT INTO cart_items(user_id,dish_id,quantity) VALUES($1,$2,$3)
-       ON CONFLICT(user_id,dish_id) DO UPDATE SET quantity=cart_items.quantity+EXCLUDED.quantity`,
-      [userId, dishId, quantity]
+      `INSERT INTO cart_items(user_id,dish_id,quantity,excluded_allergens) VALUES($1,$2,$3,$4::jsonb)
+       ON CONFLICT(user_id,dish_id) DO UPDATE SET quantity=cart_items.quantity+EXCLUDED.quantity,
+         excluded_allergens=cart_items.excluded_allergens || EXCLUDED.excluded_allergens`,
+      [userId, dishId, quantity, JSON.stringify(normalizedExclusions)]
     );
     await client.query("UPDATE carts SET updated_at=now() WHERE user_id=$1", [userId]);
     await invalidateConfirmations(client, userId);
@@ -222,7 +224,22 @@ export async function loadConversation(pool: Pool, userId: string) {
   return { history: (row.history ?? []) as ChatMessage[], pendingConfirmationId: row.pending_confirmation_id as string | null, state: (row.state ?? {}) as Record<string, unknown> };
 }
 
-export async function createConfirmation(pool: Pool, userId: string, snapshot: Array<{ dishId: string; quantity: number; pricePaise: number }>, cartHash: string) {
+export async function saveSearchExclusions(pool: Pool, userId: string, exclusions: string[]) {
+  await pool.query(
+    `INSERT INTO user_conversations(user_id,history,pending_confirmation_id,state,updated_at)
+     VALUES($1,'[]'::jsonb,NULL,jsonb_build_object('activeExcludeAllergens',$2::jsonb),now())
+     ON CONFLICT(user_id) DO UPDATE SET state=jsonb_set(COALESCE(user_conversations.state,'{}'::jsonb),'{activeExcludeAllergens}',$2::jsonb,true),updated_at=now()`,
+    [userId, JSON.stringify(exclusions)]
+  );
+}
+
+export async function loadSearchExclusions(pool: Pool, userId: string) {
+  const result = await pool.query("SELECT state->'activeExcludeAllergens' AS exclusions FROM user_conversations WHERE user_id=$1", [userId]);
+  const exclusions = result.rows[0]?.exclusions;
+  return Array.isArray(exclusions) ? exclusions.filter((value): value is string => typeof value === "string") : [];
+}
+
+export async function createConfirmation(pool: Pool, userId: string, snapshot: Array<{ dishId: string; quantity: number; pricePaise: number; excludeAllergens?: string[] }>, cartHash: string) {
   const id = `CONF-${randomUUID().replace(/-/g, "").slice(0, 24).toUpperCase()}`;
   const expiresAt = new Date(Date.now() + 10 * 60_000);
   const client = await pool.connect();
@@ -251,7 +268,7 @@ export async function getOrderForUser(pool: Pool, userId: string, orderId: strin
   );
   if (!order.rowCount) return undefined;
   const items = await pool.query(
-    `SELECT oi.dish_id,oi.quantity,oi.price_paise,d.name FROM order_items oi JOIN dishes d ON d.id=oi.dish_id WHERE oi.order_id=$1 ORDER BY d.name`, [orderId]
+    `SELECT oi.dish_id,oi.quantity,oi.price_paise,oi.excluded_allergens,d.name FROM order_items oi JOIN dishes d ON d.id=oi.dish_id WHERE oi.order_id=$1 ORDER BY d.name`, [orderId]
   );
   const row = order.rows[0];
   return {
@@ -259,7 +276,7 @@ export async function getOrderForUser(pool: Pool, userId: string, orderId: strin
     total: Number(row.total_paise) / 100, status: row.status, createdAt: new Date(row.created_at).toISOString(),
     nextTransitionAt: row.next_transition_at ? new Date(row.next_transition_at).toISOString() : null,
     estimatedDeliveryAt: row.estimated_delivery_at ? new Date(row.estimated_delivery_at).toISOString() : null,
-    items: items.rows.map((item) => ({ dishId: item.dish_id, name: item.name, quantity: Number(item.quantity), unitPrice: Number(item.price_paise) / 100 }))
+    items: items.rows.map((item) => ({ dishId: item.dish_id, name: item.name, quantity: Number(item.quantity), unitPrice: Number(item.price_paise) / 100, excludeAllergens: Array.isArray(item.excluded_allergens) ? item.excluded_allergens : [] }))
   };
 }
 
