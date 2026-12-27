@@ -139,7 +139,7 @@ async function validateCartForUser(user: DbUser, lines: Array<{ dishId: string; 
   if (!lines.length) throw new ServiceError("Your cart is empty.");
   const restaurantIds = new Set<string>();
   let totalPaise = 0;
-  const snapshot: Array<{ dishId: string; quantity: number; pricePaise: number }> = [];
+  const snapshot: Array<{ dishId: string; quantity: number; pricePaise: number; excludeAllergens: string[] }> = [];
   for (const line of lines) {
     if (!Number.isInteger(line.quantity) || line.quantity < 1 || line.quantity > 50) throw new ServiceError("Cart quantity must be between 1 and 50.");
     const dish = dishById(line.dishId);
@@ -178,7 +178,9 @@ async function createOrderForUser(user: DbUser, args: { confirmationId: string; 
     );
     if (!cartResult.rowCount) throw new ServiceError("Your cart is empty.");
     const lines = cartResult.rows.map((row) => ({ dishId: row.dish_id as string, quantity: Number(row.quantity), excludeAllergens: Array.isArray(row.excluded_allergens) ? row.excluded_allergens as string[] : [] }));
-    const validation = await validateCartForUser(user, lines);
+    const activeRestrictionsResult = await client.query("SELECT state->'activeExcludeAllergens' AS exclusions FROM user_conversations WHERE user_id=$1 FOR UPDATE", [user.id]);
+    const activeExclusions = Array.isArray(activeRestrictionsResult.rows[0]?.exclusions) ? activeRestrictionsResult.rows[0].exclusions as string[] : [];
+    const validation = await validateCartForUser(user, lines, activeExclusions);
     for (const row of cartResult.rows) {
       const catalogDish = dishById(row.dish_id);
       if (!catalogDish || Number(row.price_paise) !== rupeesToPaise(catalogDish.price)) throw new ServiceError("Menu pricing changed. Please refresh the menu and preview the order again.", 409);
@@ -384,7 +386,7 @@ app.patch("/api/cart/items/:dishId", authenticate, async (req: AuthRequest, res,
     if (dish && quantity > 0) {
       const lines = await getCartItems(pool, user.id);
       const currentLine = lines.find((line) => line.dishId === dish.id);
-      validateDishForUser(dish, user, currentLine?.excludeAllergens ?? []);
+      validateDishForUser(dish, user, [...(currentLine?.excludeAllergens ?? []), ...await loadSearchExclusions(pool, user.id)]);
       const activeRestaurants = new Set(lines.filter((line) => line.dishId !== dish.id).map((line) => dishById(line.dishId)?.restaurant_id).filter(Boolean));
       if (activeRestaurants.size && !activeRestaurants.has(dish.restaurant_id)) throw new ServiceError("A cart can contain items from only one restaurant.");
     }
@@ -402,7 +404,7 @@ app.post("/api/orders/preview", authenticate, async (req: AuthRequest, res, next
   try {
     const user = currentUser(req);
     const lines = await getCartItems(pool, user.id);
-    const validation = await validateCartForUser(user, lines);
+    const validation = await validateCartForUser(user, lines, await loadSearchExclusions(pool, user.id));
     const cart = await readCartForUser(user);
     const confirmation = await createConfirmation(pool, user.id, validation.snapshot, validation.hash);
     res.json({ ...orderPreview(user, cart, validation), confirmationId: confirmation.id, expiresAt: confirmation.expiresAt });
@@ -571,6 +573,7 @@ function createMcpServer(user: DbUser) {
     if (!restaurant) return mcpText({ restaurant: null, dishes: [], offset, limit, total: 0, hasMore: false, error: "Restaurant not found" });
     const storedExclusions = await loadSearchExclusions(pool, user.id);
     const requestedExclusions = normalizeExcludedAllergens([...storedExclusions, ...excludeAllergens]);
+    await saveSearchExclusions(pool, user.id, requestedExclusions);
     const effectiveProfile = { ...user.profile, allergens: normalizeExcludedAllergens([...(user.profile.allergens ?? []), ...requestedExclusions]) };
     let menu = dishes.filter((dish) => dish.restaurant_id === restaurantId);
     if (dishQuery) menu = menu.filter((dish) => dishNameMatches(dish, dishQuery));
@@ -625,7 +628,7 @@ function createMcpServer(user: DbUser) {
   }, async () => {
     try {
       const lines = await getCartItems(pool, user.id);
-      const validation = await validateCartForUser(user, lines);
+      const validation = await validateCartForUser(user, lines, await loadSearchExclusions(pool, user.id));
       const cart = await readCartForUser(user);
       const confirmation = await createConfirmation(pool, user.id, validation.snapshot, validation.hash);
       return mcpText({ confirmationId: confirmation.id, expiresAt: confirmation.expiresAt, ...orderPreview(user, cart, validation) });
@@ -668,7 +671,7 @@ function createMcpServer(user: DbUser) {
       try {
         const lines = await getCartItems(pool, user.id);
         const currentLine = lines.find((line) => line.dishId === dish.id);
-        validateDishForUser(dish, user, currentLine?.excludeAllergens ?? []);
+        validateDishForUser(dish, user, [...(currentLine?.excludeAllergens ?? []), ...await loadSearchExclusions(pool, user.id)]);
         const activeRestaurants = new Set(lines.filter((line) => line.dishId !== dish.id).map((line) => dishById(line.dishId)?.restaurant_id).filter(Boolean));
         if (activeRestaurants.size && !activeRestaurants.has(dish.restaurant_id)) return mcpText({ error: "A cart can contain items from only one restaurant." });
       } catch (error: any) { return mcpText({ error: error.message }); }

@@ -1,21 +1,33 @@
 # Twiggy Genie
 
-**Food ordering through conversation.**
+**A conversational food ordering platform powered by a shared commerce backend and MCP integrations.**
 
-Twiggy Genie is a food ordering platform where users can discover restaurants, explore menus, build carts and manage orders through a conversational interface. The same commerce capabilities are available to external assistants through an authenticated Model Context Protocol (MCP) server.
+Twiggy Genie lets users discover restaurants, explore menus, customize their food preferences and place orders through conversation. Users can interact with Genie through the web application or connect external MCP-compatible assistants to the same ordering capabilities.
 
-Built around a shared backend, Twiggy provides a consistent ordering experience across its web application and MCP integrations.
+## Live Deployment
+
+The project is deployed and accessible through the following services.
+
+| Service | URL |
+|---|---|
+| **Web Application** | [twiggy-chi-ruby.vercel.app](https://twiggy-chi-ruby.vercel.app/) |
+| **Backend API** | [twiggy-4xtq.onrender.com](https://twiggy-4xtq.onrender.com/) |
+| **MCP Endpoint** | [twiggy-4xtq.onrender.com/mcp](https://twiggy-4xtq.onrender.com/mcp) |
+| **API Health Check** | [api/health](https://twiggy-4xtq.onrender.com/api/health) |
+
+The frontend is hosted on Vercel, while the Express backend, commerce services and authenticated MCP server run on Render. PostgreSQL persistence is provided by Neon.
 
 ## Features
 
-- **Restaurant discovery:** Browse restaurants across six cities and explore their menus.
-- **Natural-language ordering:** Find dishes using preferences such as cuisine, dietary requirements, spice level, price and delivery time.
-- **Personalized profiles:** Save dietary preferences, allergens, location and budget.
-- **Cart management:** Add items, update quantities, remove dishes and review totals.
+- **Restaurant discovery:** Browse restaurants and menus across six Indian cities.
+- **Conversational ordering:** Find dishes using natural-language preferences, including cuisine, dietary requirements, price and delivery time.
+- **Personalized profiles:** Save dietary preferences, allergens, city and budget.
+- **Menu exploration:** Access a catalogue of 120 restaurants and 3,000 dishes.
+- **Cart management:** Add items, update quantities, remove dishes and review order totals.
 - **Order management:** Preview orders, confirm purchases, track order status and cancel eligible orders.
-- **MCP integration:** Expose the same authenticated commerce operations to external MCP-compatible clients.
-- **Persistent accounts and orders:** Store users, sessions, conversations, carts and orders in PostgreSQL.
-- **Order safeguards:** Validate dietary restrictions, allergens, restaurant availability, cart contents and order confirmations on the backend.
+- **MCP integration:** Make the same commerce operations available to external MCP-compatible assistants.
+- **Persistent storage:** Store accounts, sessions, carts, conversations and orders in PostgreSQL.
+- **Order safeguards:** Enforce dietary restrictions, allergen checks, restaurant availability, price validation and explicit order confirmation.
 
 ## Technology Stack
 
@@ -23,46 +35,47 @@ Built around a shared backend, Twiggy provides a consistent ordering experience 
 |---|---|
 | Frontend | React, TypeScript, Vite, Tailwind CSS |
 | Backend | Node.js, Express, TypeScript |
-| Agent orchestration | OpenAI-compatible Chat Completions API |
-| Tool integration | Model Context Protocol (MCP), TypeScript SDK |
+| Agent integration | OpenAI-compatible Chat Completions API |
+| Tool integration | Model Context Protocol, MCP TypeScript SDK |
 | Database | PostgreSQL, Neon |
 | Validation | Zod |
-| Testing | Vitest, live API and MCP acceptance tests |
+| Testing | Vitest, API and MCP acceptance tests |
 | Deployment | Vercel, Render |
 
 ## Architecture
 
-Twiggy uses one commerce backend for both the web application and external MCP clients.
+Twiggy uses a shared backend for both the web application and external MCP clients.
 
 ```text
-                  Users
-                    |
-          +---------+---------+
-          |                   |
-      Twiggy Web          External MCP
-       Application           Clients
-          |                   |
-          +---------+---------+
-                    |
-             Twiggy Backend
-              Express API
-                    |
-          +---------+---------+
-          |                   |
-       REST API          MCP Server
-          |             Streamable HTTP
-          |                   |
-          +---------+---------+
-                    |
-             Commerce Services
-                    |
-              PostgreSQL
-                 Neon
+                    Users
+                      |
+           +----------+----------+
+           |                     |
+      Twiggy Web             External MCP
+      Application              Clients
+           |                     |
+           +----------+----------+
+                      |
+                Twiggy Backend
+                 Express API
+                      |
+           +----------+----------+
+           |                     |
+        REST API             MCP Server
+                              Streamable
+                                HTTP
+           |                     |
+           +----------+----------+
+                      |
+               Commerce Services
+                      |
+                  PostgreSQL
+                    (Neon)
 ```
 
-The web application communicates with the REST API for account, profile and commerce operations. Genie uses the authenticated MCP tools for conversational ordering. External MCP clients connect to the same server and operate on the same commerce services and user-specific data.
+The web application uses the REST API for account, profile and commerce operations. Genie interacts with the authenticated MCP server to discover and execute ordering tools. External MCP clients connect to the same server and use the same backend operations.
 
-This keeps catalogue access, cart operations, order validation and confirmation rules consistent across clients.
+This keeps catalogue access, cart management, order validation and confirmation rules consistent across clients.
 
 ## Project Structure
 
@@ -127,41 +140,33 @@ npm ci
 
 **3. Configure environment variables**
 
-Copy the example file:
-
-```bash
-cp .env.example .env
-```
-
-On Windows PowerShell:
+Copy the example environment file:
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Configure the database and provider credentials in `.env` before proceeding.
+Configure your database connection strings and provider credentials in `.env`.
 
-**4. Set up the database**
+**4. Apply database migrations**
 
 ```bash
 npm run db:migrate
+```
+
+**5. Import the restaurant and dish catalogue**
+
+```bash
 npm run db:seed
 ```
 
-**5. Start the application**
+**6. Start the application**
 
 ```bash
 npm run dev
 ```
 
-The application will be available at:
-
-| Service | Local URL |
-|---|---|
-| Web application | http://localhost:5173 |
-| Backend API | http://localhost:3001 |
-| MCP endpoint | http://localhost:3001/mcp |
-| Health check | http://localhost:3001/api/health |
+The development server starts the frontend and backend workspaces together.
 
 ## Environment Configuration
 
@@ -174,24 +179,32 @@ The application reads configuration from the root `.env` file.
 | `DATABASE_URL_UNPOOLED` | Direct PostgreSQL connection string for migrations and seeding. |
 | `DATABASE_SSL` | Enables SSL for database connections. |
 | `DATABASE_POOL_MAX` | Maximum database pool connections. |
-| `LLM_API_KEY` | Provider API key used by Genie. |
+| `LLM_API_KEY` | API key for the configured model provider. |
 | `LLM_BASE_URL` | OpenAI-compatible API base URL. |
-| `LLM_MODEL` | Model identifier. |
-| `TWIGGY_API_URL` | Public backend URL used by the server-side MCP client. |
-| `CORS_ORIGIN` | Allowed frontend origins, separated by commas. |
-| `VITE_API_BASE_URL` | Backend API base URL used by the frontend. |
-| `DELIVERY_SPEED_KMH` | Travel-speed assumption used for delivery estimates. |
-| `ORDER_TRANSITION_DELAY_SECONDS` | Delay between simulated order status transitions. |
-| `LLM_MAX_INPUT_TOKENS` | Maximum input-token budget for provider requests. |
+| `LLM_MODEL` | Provider model identifier. |
+| `LLM_MAX_INPUT_TOKENS` | Maximum input-token budget. |
+| `TWIGGY_API_URL` | Backend base URL used by the server-side MCP client. |
+| `VITE_API_BASE_URL` | Backend API URL used by the frontend. |
+| `CORS_ORIGIN` | Comma-separated list of allowed frontend origins. |
+| `DELIVERY_SPEED_KMH` | Travel-speed assumption used for ETA calculations. |
+| `ORDER_TRANSITION_DELAY_SECONDS` | Delay between order status transitions. |
 | `EVAL_LIMIT` | Number of evaluation scenarios to execute. |
 | `EVAL_DELAY_MS` | Delay between evaluation scenarios. |
+| `LLM_INPUT_PRICE_PER_MILLION` | Optional input-token pricing for cost reporting. |
+| `LLM_OUTPUT_PRICE_PER_MILLION` | Optional output-token pricing for cost reporting. |
 
-Additional optional pricing variables are available for token-cost reporting:
+For the deployed application, the frontend and backend configuration is:
 
-- `LLM_INPUT_PRICE_PER_MILLION`
-- `LLM_OUTPUT_PRICE_PER_MILLION`
+```env
+# Frontend (Vercel)
+VITE_API_BASE_URL=https://twiggy-4xtq.onrender.com/api
 
-For local development, `TWIGGY_API_URL` should point to `http://localhost:3001`. For production, use the deployed backend URL.
+# Backend (Render)
+TWIGGY_API_URL=https://twiggy-4xtq.onrender.com
+CORS_ORIGIN=https://twiggy-chi-ruby.vercel.app
+```
+
+Keep database credentials and provider API keys on the backend. Do not expose them through frontend environment variables or commit `.env` to the repository.
 
 Run the environment validation script with:
 
@@ -201,83 +214,85 @@ npm run env:check
 
 ## API Reference
 
-The Express API provides the following operations.
+The Express backend exposes REST endpoints for authentication, profiles, restaurant discovery, cart operations and order management.
 
 ### Authentication and profiles
 
 | Method | Endpoint | Description |
 |---|---|---|
-| POST | `/api/auth/signup` | Create an account. |
-| POST | `/api/auth/login` | Authenticate a user. |
-| POST | `/api/auth/logout` | Revoke the current session. |
-| GET | `/api/profile` | Retrieve the current profile. |
-| PUT | `/api/profile` | Update profile preferences. |
+| `POST` | `/api/auth/signup` | Create an account. |
+| `POST` | `/api/auth/login` | Authenticate a user. |
+| `POST` | `/api/auth/logout` | Revoke the current session. |
+| `GET` | `/api/profile` | Retrieve the current user profile. |
+| `PUT` | `/api/profile` | Update user preferences. |
 
-Authenticated routes use bearer-token authentication:
+Authenticated endpoints use bearer-token authentication:
 
 ```http
 Authorization: Bearer <token>
 ```
 
-### Restaurants and menus
+### Restaurant and menu operations
 
 | Method | Endpoint | Description |
 |---|---|---|
-| GET | `/api/featured` | Retrieve featured restaurants and dishes. |
-| GET | `/api/restaurants` | Search and filter restaurants. |
-| GET | `/api/restaurants/:id/menu` | Retrieve a restaurant's menu. |
+| `GET` | `/api/featured` | Retrieve featured restaurants and dishes. |
+| `GET` | `/api/restaurants` | Search and filter restaurants. |
+| `GET` | `/api/restaurants/:id/menu` | Retrieve a restaurant menu. |
 
-### Cart and orders
-
-| Method | Endpoint | Description |
-|---|---|---|
-| GET | `/api/cart` | View the current cart. |
-| POST | `/api/cart/items` | Add an item to the cart. |
-| PATCH | `/api/cart/items/:dishId` | Update item quantity. |
-| DELETE | `/api/cart/items/:dishId` | Remove an item. |
-| POST | `/api/orders/preview` | Validate and preview an order. |
-| POST | `/api/orders` | Place an order using a confirmation ID. |
-| GET | `/api/orders` | List previous orders. |
-| GET | `/api/orders/:id` | Retrieve order details and status. |
-| POST | `/api/orders/:id/cancel` | Cancel an eligible order. |
-
-### Genie
+### Cart and order operations
 
 | Method | Endpoint | Description |
 |---|---|---|
-| POST | `/api/genie/chat` | Send a conversational request. |
-| POST | `/api/genie/chat/stream` | Receive streamed responses and tool activity through SSE. |
-| POST | `/api/genie/reset` | Reset the current conversation. |
+| `GET` | `/api/cart` | View the current cart. |
+| `POST` | `/api/cart/items` | Add an item to the cart. |
+| `PATCH` | `/api/cart/items/:dishId` | Update item quantity. |
+| `DELETE` | `/api/cart/items/:dishId` | Remove an item. |
+| `POST` | `/api/orders/preview` | Validate and preview an order. |
+| `POST` | `/api/orders` | Place an order using a confirmation ID. |
+| `GET` | `/api/orders` | List previous orders. |
+| `GET` | `/api/orders/:id` | Retrieve order details and status. |
+| `POST` | `/api/orders/:id/cancel` | Cancel an eligible order. |
 
-### Health
+### Genie endpoints
 
-```http
-GET /api/health
-```
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/api/genie/chat` | Send a conversational request. |
+| `POST` | `/api/genie/chat/stream` | Receive streamed responses and tool activity using SSE. |
+| `POST` | `/api/genie/reset` | Reset the current conversation. |
 
-Returns database connectivity and catalogue information.
+### Health check
+
+The deployed backend health endpoint is:
+
+[https://twiggy-4xtq.onrender.com/api/health](https://twiggy-4xtq.onrender.com/api/health)
+
+It returns database connectivity and catalogue information.
 
 ## Model Context Protocol (MCP)
 
-Twiggy exposes its commerce operations through a Streamable HTTP MCP endpoint:
+Twiggy exposes its commerce operations through an authenticated Streamable HTTP MCP server.
 
-```text
-http://localhost:3001/mcp
+**Production MCP endpoint:**
+
+[https://twiggy-4xtq.onrender.com/mcp](https://twiggy-4xtq.onrender.com/mcp)
+
+MCP clients connect using the Streamable HTTP transport and provide a valid Twiggy user token through the HTTP Authorization header.
+
+```http
+Authorization: Bearer <token>
 ```
 
-In production, use the deployed HTTPS backend URL followed by `/mcp`.
-
-Every MCP connection requires an authenticated user token in the HTTP Authorization header.
-
-### Available Tools
+### Available MCP Tools
 
 | Tool | Description |
 |---|---|
-| `search_restaurants` | Find restaurants using location, cuisine and other preferences. |
+| `search_restaurants` | Discover restaurants using city, cuisine and food preferences. |
 | `get_menu` | Retrieve a restaurant's menu. |
-| `add_to_cart` | Add a dish to the authenticated user's cart. |
+| `add_to_cart` | Add dishes to the authenticated user's cart. |
 | `view_cart` | Retrieve cart items and totals. |
-| `preview_order` | Validate the cart and create an order preview. |
+| `preview_order` | Validate the cart and generate an order preview. |
 | `place_order` | Place an order using a valid confirmation. |
 | `track_order` | Retrieve the status of an order. |
 | `cancel_order` | Cancel an eligible order. |
@@ -288,37 +303,37 @@ Additional helper tools:
 - `update_cart_item`
 - `remove_from_cart`
 
+The web Genie discovers the available tool schemas from the running MCP server and executes operations through the official MCP TypeScript SDK. External MCP clients use the same tools and backend services.
+
 ### Connecting an MCP Client
 
-Configure the client with:
+Configure the MCP client with:
 
 | Setting | Value |
 |---|---|
 | Transport | Streamable HTTP |
-| Server URL | `https://<backend-domain>/mcp` |
-| Authorization | `Bearer <user-token>` |
+| Server URL | `https://twiggy-4xtq.onrender.com/mcp` |
+| Authentication | Bearer token |
 
-A token can be obtained by registering or signing into a Twiggy account. An evaluation token can also be created through `POST /api/eval/token`.
+For MCP Inspector, select Streamable HTTP, enter the production MCP endpoint and configure the Authorization header.
 
-For MCP Inspector, select Streamable HTTP and provide the endpoint and Authorization header.
-
-The MCP server uses the same authenticated backend operations as Genie, so external clients do not require a separate commerce integration.
+A user token can be obtained by registering or signing into the Twiggy web application. An evaluation token can also be generated through the evaluation endpoint.
 
 ## Ordering and Validation
 
-Order placement follows an explicit preview-and-confirm process:
+Order placement follows an explicit preview-and-confirm workflow:
 
 1. Validate the user's cart and its contents.
-2. Generate a short-lived confirmation linked to the user and cart.
-3. Present the order details and total.
+2. Generate a short-lived confirmation associated with the user and cart.
+3. Present the order details, total and applicable approval requirements.
 4. Obtain explicit user confirmation.
 5. Validate the confirmation and create the order transactionally.
 
-Confirmations are bound to the user and a hash of the cart contents. They expire after ten minutes and cannot be reused.
+Confirmations are user-bound, expire after ten minutes and are associated with a hash of the cart contents and current prices. They cannot be reused.
 
 Additional approval is required when an order exceeds the user's configured budget or has a total above ₹2,000.
 
-The backend enforces dietary preferences, declared allergens, restaurant availability, single-restaurant cart rules and current catalogue prices during commerce operations.
+Dietary restrictions, allergens, restaurant availability, cart consistency and current prices are validated by the backend during commerce operations.
 
 ## Catalogue
 
@@ -326,19 +341,27 @@ The supplied dataset contains:
 
 - **120 restaurants**
 - **3,000 dishes**
-- **6 supported cities:** Bengaluru, Mumbai, Delhi, Hyderabad, Pune and Chennai.
-- Restaurant metadata, coordinates, cuisines and opening availability.
-- Dish metadata including price, dietary classification, allergens, spice level, preparation time and rating.
+- **6 cities:** Bengaluru, Mumbai, Delhi, Hyderabad, Pune and Chennai.
 
-Dataset files are located in:
+Restaurant records include location, cuisine, coordinates, ratings and availability.
+
+Dish records include price, dietary classification, allergens, spice level, preparation time and rating.
+
+The dataset is located in:
 
 ```text
 dataset/twiggy_genie_v1/
 ```
 
-The JSON files are used by the application's typed catalogue layer. The database seed process imports the catalogue into PostgreSQL for persistent commerce relationships.
+Main files:
 
-To refresh the database after updating the dataset:
+- `restaurants.json` and `restaurants.csv`
+- `dishes.json` and `dishes.csv`
+- `intents.json`
+
+The application uses a typed catalogue layer, while the seed process imports the supplied data into PostgreSQL for persistent commerce relationships.
+
+To refresh the database after updating the catalogue:
 
 ```bash
 npm run db:seed
@@ -346,7 +369,7 @@ npm run db:seed
 
 ## Order Lifecycle
 
-Orders move through the following statuses:
+New orders begin with the `PLACED` status and progress through:
 
 ```text
 PLACED
@@ -362,11 +385,11 @@ DELIVERED
 
 Eligible orders can be cancelled while their status is `PLACED` or `ACCEPTED`.
 
-Order transitions are persisted in PostgreSQL, allowing the simulator to continue after application restarts.
+Order transitions are persisted in PostgreSQL and managed by the backend lifecycle simulator.
 
-Delivery estimates combine preparation time with distance-based travel calculations.
+Delivery estimates combine dish preparation time with distance-based travel calculations.
 
-## Testing
+## Testing and Evaluation
 
 Build both workspaces:
 
@@ -380,19 +403,19 @@ Run backend unit tests:
 npm run test
 ```
 
-Run live authentication acceptance tests:
+Live authentication acceptance tests:
 
 ```bash
 npm run test:live:auth
 ```
 
-Run live MCP acceptance tests:
+Live MCP acceptance tests:
 
 ```bash
 npm run test:live:mcp
 ```
 
-Run the end-to-end assignment scenario:
+End-to-end Genie ordering scenario:
 
 ```bash
 npm run test:live:assignment
@@ -410,20 +433,24 @@ To execute all 40 supplied evaluation scenarios:
 EVAL_LIMIT=40 npm run eval
 ```
 
-The evaluation runner records task outcomes, safety findings, tool calls, response latency and available token usage. Results are written to:
+The evaluation runner records task outcomes, safety findings, tool calls, response latency and available token usage.
+
+Results are written to:
 
 ```text
 evals/results/latest.json
 evals/results/latest.md
 ```
 
-Live acceptance tests and evaluations require a running API, a configured database and valid provider credentials where applicable.
+Live acceptance tests and evaluations require a running backend, a configured database and valid provider credentials where applicable.
 
 ## Deployment
 
-Twiggy can be deployed with the frontend and backend hosted separately.
+Twiggy is deployed using separate frontend and backend services.
 
-### Frontend — Vercel
+**Frontend — Vercel**
+
+[https://twiggy-chi-ruby.vercel.app/](https://twiggy-chi-ruby.vercel.app/)
 
 | Setting | Value |
 |---|---|
@@ -433,13 +460,9 @@ Twiggy can be deployed with the frontend and backend hosted separately.
 | Build Command | `npm run build -w @twiggy/web` |
 | Output Directory | `apps/web/dist` |
 
-Set the frontend environment variable:
+**Backend — Render**
 
-```env
-VITE_API_BASE_URL=https://<backend-domain>/api
-```
-
-### Backend — Render
+[https://twiggy-4xtq.onrender.com/](https://twiggy-4xtq.onrender.com/)
 
 | Setting | Value |
 |---|---|
@@ -448,9 +471,6 @@ VITE_API_BASE_URL=https://<backend-domain>/api
 | Build Command | `npm ci && npm run build -w @twiggy/api` |
 | Start Command | `npm run start -w @twiggy/api` |
 
-Configure the production database, provider credentials and backend URLs in the service's environment settings.
+The backend connects to Neon PostgreSQL and serves both the REST API and MCP endpoint. Production environment variables are configured through the hosting service.
 
-Set `CORS_ORIGIN` to the exact deployed frontend origin. For multiple frontend origins, separate them with commas.
-
-Run database migrations and catalogue seeding against the production database before serving traffic. Verify the `/api/health` endpoint and the MCP endpoint after deployment.
-
+For a fresh deployment, apply the database migrations and seed the catalogue before serving requests. Configure the frontend origin in `CORS_ORIGIN` and verify the deployed health endpoint after deployment.

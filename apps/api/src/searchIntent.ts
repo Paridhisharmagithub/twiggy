@@ -94,6 +94,7 @@ export function parseStructuredFoodSearch(message: string, city: string, current
   const excludeAllergens = normalizeExcludedAllergens([...currentExclusions, ...requestExclusions]);
   let query = text
     .replace(/^\s*(?:(?:i(?:'m)?\s+)?(?:looking\s+for|want|need)|find|search(?:\s+for)?|show(?:\s+me)?|order|get|recommend(?:\s+me)?)\s+/i, "")
+    .replace(/\bi['’]m\b/gi, " ")
     .replace(/\b(?:very|extra|moderately)?\s*(?:spicy|hot)\b/gi, " ")
     .replace(/\b(?:vegetarian|veg)\b/gi, " ")
     .replace(/\b(?:no|without|avoid|free\s+of)\s+(?:the\s+)?(?:peanuts?|groundnuts?)\b/gi, " ")

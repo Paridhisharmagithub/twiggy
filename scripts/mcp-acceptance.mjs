@@ -71,3 +71,42 @@ try {
 } finally {
   await client.close();
 }
+
+async function connectForToken(token) {
+  const restrictionClient = new Client({ name: "twiggy-allergen-acceptance", version: "1.0.0" });
+  await restrictionClient.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${token}` } }
+  }));
+  return restrictionClient;
+}
+const restrictionUser = await http("/api/eval/token", {
+  method: "POST", headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ diet: "veg", allergens: [], city: "Bengaluru", budget: 1000 })
+});
+const restrictionClient = await connectForToken(restrictionUser.token);
+let mutationBlocked;
+try {
+  await restrictionClient.callTool({ name: "search_dishes", arguments: { dishQuery: "Lemon Rice", city: "Bengaluru", excludeAllergens: ["groundnut"], limit: 10 } });
+  const add = resultData(await restrictionClient.callTool({ name: "add_to_cart", arguments: { dishId: "D0010", quantity: 1, operationId: crypto.randomUUID() } }));
+  mutationBlocked = add.ok === false && /allergen/i.test(add.error || "");
+  if (!mutationBlocked) throw new Error("Request exclusion did not block a peanut-containing dish during cart addition.");
+} finally { await restrictionClient.close(); }
+
+const placementUser = await http("/api/eval/token", {
+  method: "POST", headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ diet: "veg", allergens: [], city: "Bengaluru", budget: 1000 })
+});
+const placementClient = await connectForToken(placementUser.token);
+let placementBlocked;
+try {
+  const callPlacement = async (name, args = {}) => resultData(await placementClient.callTool({ name, arguments: args }));
+  const addedBeforeRestriction = await callPlacement("add_to_cart", { dishId: "D0010", quantity: 1, operationId: crypto.randomUUID() });
+  if (!addedBeforeRestriction.ok) throw new Error(addedBeforeRestriction.error || "Initial test cart add failed.");
+  const oldPreview = await callPlacement("preview_order");
+  if (!oldPreview.confirmationId) throw new Error(oldPreview.error || "Test order preview failed.");
+  await callPlacement("search_dishes", { dishQuery: "Lemon Rice", city: "Bengaluru", excludeAllergens: ["peanuts"], limit: 10 });
+  const place = await callPlacement("place_order", { confirmationId: oldPreview.confirmationId });
+  placementBlocked = !place.order && /allergen/i.test(place.error || "");
+  if (!placementBlocked) throw new Error("Request exclusion did not block a peanut-containing dish during order placement.");
+} finally { await placementClient.close(); }
+console.log(JSON.stringify({ requestAllergenBlockedAtCartAddition: mutationBlocked, requestAllergenBlockedAtPlacement: placementBlocked }));
